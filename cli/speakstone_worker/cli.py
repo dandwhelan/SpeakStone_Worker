@@ -759,7 +759,7 @@ def _confirm_and_install(console, install, game, chosen, previewer=addons.previe
         return "Nothing available to install."
     console.print(f"\n  [{board.GOLD}]Ready to install ({len(items)} add-on{'s' if len(items) != 1 else ''}):[/]")
     for it in items:
-        console.print(f"    • {escape(addons.friendly_name(it['name']))}  "
+        console.print(f"    * {escape(addons.friendly_name(it['name']))}  "
                       f"[green]v{escape(str(it['version']))}[/]  [dim]({addons.format_bytes(it['size'])})[/]")
         if it.get("notes"):
             first_line = it["notes"].splitlines()[0]
@@ -863,8 +863,8 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
         presets = addons.PRESETS.get(gname, ())
 
         clear(console)
-        src_note = "" if from_github else "  [dim](offline list — press [R] to refresh from GitHub)[/]"
-        console.print(f"\n[{board.GOLD}]SPEAKSTONE ADD-ONS — {escape(nice_game)}[/]{src_note}")
+        src_note = "" if from_github else "  [dim](offline list - press [R] to refresh from GitHub)[/]"
+        console.print(f"\n[{board.GOLD}]SPEAKSTONE ADD-ONS - {escape(nice_game)}[/]{src_note}")
         console.print(f"  [dim]{escape(str(game / 'Interface' / 'AddOns'))}[/]\n")
 
         if base_name not in inst_names and base_name not in ign:
@@ -872,13 +872,13 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
             console.print(f"    [dim]Install it with [I] -> base, or pick a preset with [P].[/]\n")
 
         if health_issues:
-            console.print(f"  [red]Health issues ({len(health_issues)}) — press [H] to repair:[/]")
+            console.print(f"  [red]Health issues ({len(health_issues)}) - press [H] to repair:[/]")
             for iss in health_issues:
                 console.print(f"    ! {escape(iss['message'])}")
             console.print("")
 
         if retired_pairs:
-            console.print(f"  [{board.AMBER}]Retired pack(s) found — press [C] to replace:[/]")
+            console.print(f"  [{board.AMBER}]Retired pack(s) found - press [C] to replace:[/]")
             for old_n, reps in retired_pairs:
                 rep_lbl = ", ".join(addons.friendly_name(r) for r in reps)
                 console.print(f"    ! {escape(old_n)} is superseded by {escape(rep_lbl)}")
@@ -890,7 +890,7 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
         else:
             for name, _folder, ver, reason in inst_rows:
                 tag = f"[dim]({escape(reason)})[/]" if reason else f"[green]v{escape(str(ver or '?'))}[/]"
-                console.print(f"    • {escape(addons.friendly_name(name))}  {tag}  [dim]{escape(name)}[/]")
+                console.print(f"    * {escape(addons.friendly_name(name))}  {tag}  [dim]{escape(name)}[/]")
 
         num = 1
         if new_list:
@@ -1002,7 +1002,7 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
             for pi, (pkey, ptitle, pdesc, _members) in enumerate(presets, 1):
                 want = [n for n in addons.preset_addons(gname, pkey, catalog) if n not in inst_names]
                 console.print(f"    [{board.GOLD}][{pi}][/] [bold]{escape(ptitle)}[/] "
-                              f"[dim]({len(want)} to install) — {escape(pdesc)}[/]")
+                              f"[dim]({len(want)} to install) - {escape(pdesc)}[/]")
             console.show_cursor(True)
             try:
                 raw = (ask("Pick a preset number (blank to cancel): ") or "").strip()
@@ -1075,7 +1075,7 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
             note = " | ".join(parts) if parts else "Nothing removed."
         elif k == "w" and saved_notes:
             clear(console)
-            console.print(f"\n[{board.GOLD}]WHAT'S NEW — {escape(nice_game)}[/]\n")
+            console.print(f"\n[{board.GOLD}]WHAT'S NEW - {escape(nice_game)}[/]\n")
             for aname, info in sorted(saved_notes.items()):
                 if not isinstance(info, dict) or not info.get("text"):
                     continue
@@ -2422,7 +2422,18 @@ def main(argv=None):
             elif choice == "4":
                 send_wow_text_now(console, install, st)
             elif choice == "5":
-                manage_addons_menu(console, install, st)
+                try:
+                    manage_addons_menu(console, install, st)
+                except Exception as e:
+                    import traceback
+                    log_background_error(install, f"add-ons manager failed: {traceback.format_exc().strip()}")
+                    console.print(f"\n[{board.AMBER}]Add-ons manager hit an error ({type(e).__name__}: {escape(str(e)[:160])}).[/]")
+                    console.print("[dim]Details were saved to work/logs/background.log.[/]")
+                    console.show_cursor(True)
+                    try:
+                        input("Press Enter to go back to the menu. ")
+                    except EOFError:
+                        pass
             elif choice in ("q", "\x1b"):
                 return 0
             choice = None

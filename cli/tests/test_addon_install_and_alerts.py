@@ -467,3 +467,29 @@ def test_format_release_notes():
     assert "comment" not in out
     assert "v6.1.3" in out and "Fixed quest audio" in out and "Added 50 lines" in out
 
+
+def test_manage_addons_menu_renders_cleanly_on_cp850_console(tmp_path):
+    """Regression: em-dash/bullet chars crashed classic UK/US Windows consoles (cp850/cp437)."""
+    g = make_game(tmp_path, installed={"SpeakStone_Main": "6.1.3", "SpeakStone_Pack_Chatter": "5.0.0"}, game="_retail_")
+    install = tmp_path / "app"
+    install.mkdir()
+    st = settings.Settings(install / "cli.json")
+
+    class BackKeys:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def wait(self): return "b"
+
+    buf = io.BytesIO()
+    stream = io.TextIOWrapper(buf, encoding="cp850", errors="strict")
+    c = Console(file=stream, width=100, color_system=None)
+    cli.manage_addons_menu(
+        c, install, st,
+        find_games=lambda: [g],
+        catalog_fetcher=lambda: (addons.KNOWN_ADDONS, False),
+        keys_factory=BackKeys,
+        clear=lambda con: None,
+    )
+    stream.flush()
+    assert b"SPEAKSTONE ADD-ONS - Retail" in buf.getvalue()
+

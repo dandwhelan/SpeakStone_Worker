@@ -22,6 +22,7 @@ put back at the next run from what is left in the staging folder.
 The base add-on is updated before the packs of that game folder, and the packs wait when it could not be: packs from
 6.1.1 on store long lines in parts that an older base add-on cannot play.
 """
+import http.client
 import json
 import os
 import re
@@ -326,7 +327,7 @@ def http_json(url, timeout=API_TIMEOUT):
         if e.code in (403, 429):
             raise UpdateError("GitHub is limiting requests; trying again later") from None
         raise UpdateError(f"GitHub answered HTTP {e.code}") from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise UpdateError(f"could not reach GitHub ({type(e).__name__})") from None
 
 
@@ -347,7 +348,7 @@ def http_download(url, dest, expected, timeout=DOWNLOAD_TIMEOUT):
                 f.write(chunk)
     except urllib.error.HTTPError as e:
         raise UpdateError(f"download failed (HTTP {e.code})") from None
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
         raise UpdateError(f"download failed ({type(e).__name__})") from None
     return got
 
@@ -702,7 +703,7 @@ def catalog_or_fallback(get=http_json):
         cat = fetch_catalog(get=get)
         if any(cat.values()):
             return cat, True
-    except UpdateError:
+    except Exception:
         pass
     return {g: list(v) for g, v in KNOWN_ADDONS.items()}, False
 
@@ -778,7 +779,7 @@ def format_release_notes(body, max_lines=4, max_chars=300):
             break
     out = "\n".join(lines).strip()
     if len(out) > max_chars:
-        out = out[:max_chars - 1].rstrip() + "…"
+        out = out[:max_chars - 3].rstrip() + "..."
     return out
 
 
@@ -879,7 +880,7 @@ def check_health(game):
     elif base_ver and max_pack_ver and is_newer(max_pack_ver, base_ver):
         # Packs >= 6.1.1 store split long lines that older base add-ons cannot play
         if parse_version(base_ver) and parse_version(base_ver) < (6, 1, 1) and parse_version(max_pack_ver) >= (6, 1, 1):
-            msg = f"{friendly_name(base_name)} v{base_ver} is older than packs (v{max_pack_ver}) — long lines will not play"
+            msg = f"{friendly_name(base_name)} v{base_ver} is older than packs (v{max_pack_ver}) - long lines will not play"
         else:
             msg = f"{friendly_name(base_name)} v{base_ver} is older than installed packs (v{max_pack_ver})"
         issues.insert(0, {
