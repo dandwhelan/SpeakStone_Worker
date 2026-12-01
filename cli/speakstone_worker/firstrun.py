@@ -153,3 +153,47 @@ def next_choice(c, service_installed):
     if (c["update_addons"] or c["send_wow_text"]) and not service_installed:
         return "2"
     return None
+
+
+def missing_base_games(wow_folder="", find_games=None):
+    """Supported WoW game folders found on this PC that do not have their SpeakStone base add-on installed."""
+    from . import addons, wowtext
+    try:
+        games = (find_games or (lambda: wowtext.find_games(wowtext.candidate_roots(wow_folder or None))))()
+    except Exception:
+        return []
+    out = []
+    for g in games:
+        if g.name not in addons.SUPPORTED_GAMES:
+            continue
+        inst = {n for n, *_ in addons.installed_addons(g)}
+        if addons.BASE_FOR_GAME[g.name] not in inst:
+            out.append(g)
+    return out
+
+
+def offer_initial_install(console, install, st, keys_factory, find_games=None, open_manager=None, clear=None):
+    """Right after the first-start menu: if a supported WoW game is found without SpeakStone, offer a one-step
+    jump into the Add-ons installer. -> True when the user chose to open the installer."""
+    from . import wowtext
+    missing = missing_base_games(st["wow_folder"], find_games=find_games)
+    if not missing:
+        return False
+    names = ", ".join(wowtext.GAME_NAMES.get(g.name, g.name) for g in missing)
+    g = board.GOLD
+    if clear:
+        clear(console)
+    console.print(Text.from_markup(
+        f"\n[{g}]SPEAKSTONE IS NOT INSTALLED YET[/]\n\n"
+        f"  World of Warcraft ([bold]{escape(names)}[/]) was found on this PC without the SpeakStone add-on.\n"
+        f"  You can install the base add-on and a Starter or Full voice pack preset right now (WoW must be closed).\n\n"
+        f"  [{g}][Y][/] Install SpeakStone now\n"
+        f"  [{g}][N][/] Skip for now  [{board.DIM}](you can install any time from menu [5])[/]\n"
+    ))
+    with keys_factory() as keys:
+        k = keys.wait()
+    if k in ("y", "\r", "\n"):
+        if open_manager:
+            open_manager(console, install, st)
+        return True
+    return False

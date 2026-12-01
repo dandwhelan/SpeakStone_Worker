@@ -40,9 +40,87 @@ from . import __version__
 
 OWNER = "dandwhelan"
 API = "https://api.github.com/repos/{owner}/{repo}/releases/latest"
+REPOS_API = "https://api.github.com/users/{owner}/repos?per_page=100&type=owner"
 ALLOWED_HOSTS = ("api.github.com", "github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com")
 BASE_ADDONS = ("SpeakStone_Main", "SpeakStone_Forever_Main")
+SUPPORTED_GAMES = ("_retail_", "_forever_")
+BASE_FOR_GAME = {"_retail_": "SpeakStone_Main", "_forever_": "SpeakStone_Forever_Main"}
+RETIRED_ADDONS = frozenset({"SpeakStone_Pack_Chatter"})   # replaced by Part1/2/3; never offered as a new install
+RETIRED_REPLACEMENTS = {
+    "SpeakStone_Pack_Chatter": (
+        "SpeakStone_Pack_Chatter_Part1",
+        "SpeakStone_Pack_Chatter_Part2",
+        "SpeakStone_Pack_Chatter_Part3",
+    ),
+}
+PRESETS = {
+    "_retail_": (
+        ("starter", "Retail Starter", "Base add-on + current expansions (Midnight, The War Within) + Chatter",
+         ("SpeakStone_Main", "SpeakStone_Pack_Midnight", "SpeakStone_Pack_TheWarWithin",
+          "SpeakStone_Pack_Chatter_Part1", "SpeakStone_Pack_Chatter_Part2", "SpeakStone_Pack_Chatter_Part3")),
+        ("full", "Full Retail", "Base add-on + every Retail voice pack", None),
+    ),
+    "_forever_": (
+        ("starter", "Forever Starter", "Forever base add-on + Audio Pack 1 + Forever Chatter",
+         ("SpeakStone_Forever_Main", "SpeakStone_Forever_Audio_Pack1", "SpeakStone_Forever_Chatter")),
+        ("full", "Full Forever", "Forever base add-on + every WoW Forever voice pack", None),
+    ),
+}
+KNOWN_ADDONS = {
+    "_retail_": (
+        "SpeakStone_Main",
+        "SpeakStone_Pack_Classic_Part1",
+        "SpeakStone_Pack_Classic_Part2",
+        "SpeakStone_Pack_TheBurningCrusade",
+        "SpeakStone_Pack_WrathoftheLichKing",
+        "SpeakStone_Pack_Cataclysm_Part1",
+        "SpeakStone_Pack_Cataclysm_Part2",
+        "SpeakStone_Pack_MistsofPandaria",
+        "SpeakStone_Pack_WarlordsofDraenor",
+        "SpeakStone_Pack_Legion",
+        "SpeakStone_Pack_BattleforAzeroth",
+        "SpeakStone_Pack_Shadowlands",
+        "SpeakStone_Pack_Dragonflight",
+        "SpeakStone_Pack_TheWarWithin",
+        "SpeakStone_Pack_Midnight",
+        "SpeakStone_Pack_Chatter_Part1",
+        "SpeakStone_Pack_Chatter_Part2",
+        "SpeakStone_Pack_Chatter_Part3",
+    ),
+    "_forever_": (
+        "SpeakStone_Forever_Main",
+        "SpeakStone_Forever_Audio_Pack1",
+        "SpeakStone_Forever_Audio_Pack2",
+        "SpeakStone_Forever_Audio_Pack3",
+        "SpeakStone_Forever_Chatter",
+    ),
+}
+FRIENDLY_NAMES = {
+    "SpeakStone_Main": "SpeakStone (base add-on)",
+    "SpeakStone_Forever_Main": "SpeakStone Forever (base add-on)",
+    "SpeakStone_Pack_Classic_Part1": "Classic (Part 1)",
+    "SpeakStone_Pack_Classic_Part2": "Classic (Part 2)",
+    "SpeakStone_Pack_TheBurningCrusade": "The Burning Crusade",
+    "SpeakStone_Pack_WrathoftheLichKing": "Wrath of the Lich King",
+    "SpeakStone_Pack_Cataclysm_Part1": "Cataclysm (Part 1)",
+    "SpeakStone_Pack_Cataclysm_Part2": "Cataclysm (Part 2)",
+    "SpeakStone_Pack_MistsofPandaria": "Mists of Pandaria",
+    "SpeakStone_Pack_WarlordsofDraenor": "Warlords of Draenor",
+    "SpeakStone_Pack_Legion": "Legion",
+    "SpeakStone_Pack_BattleforAzeroth": "Battle for Azeroth",
+    "SpeakStone_Pack_Shadowlands": "Shadowlands",
+    "SpeakStone_Pack_Dragonflight": "Dragonflight",
+    "SpeakStone_Pack_TheWarWithin": "The War Within",
+    "SpeakStone_Pack_Midnight": "Midnight",
+    "SpeakStone_Pack_Chatter_Part1": "Chatter (Part 1)",
+    "SpeakStone_Pack_Chatter_Part2": "Chatter (Part 2)",
+    "SpeakStone_Pack_Chatter_Part3": "Chatter (Part 3)",
+    "SpeakStone_Forever_Audio_Pack1": "Forever Audio Pack 1",
+    "SpeakStone_Forever_Audio_Pack2": "Forever Audio Pack 2",
+    "SpeakStone_Forever_Audio_Pack3": "Forever Audio Pack 3",
+    "SpeakStone_Forever_Chatter": "Forever Chatter",
+}
 NAME_RE = re.compile(r"^SpeakStone_(?:Main|Forever_Main|Pack_[A-Za-z0-9_]{1,60}|Forever_[A-Za-z0-9_]{1,60})$")
 DEV_MARKER = ".no-auto-update"
 MAX_ZIP_BYTES = 1_000_000_000          # the biggest pack zip is ~520 MB (CurseForge's cap is ~513 MB)
@@ -296,7 +374,11 @@ def pick_release(name, data):
         raise UpdateError("the release link points somewhere other than GitHub")
     if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_ZIP_BYTES:
         raise UpdateError("the release zip's size is missing or too big")
-    return {"version": version, "url": url, "size": size}
+    rel = {"version": version, "url": url, "size": size}
+    notes = (data.get("body") or "").strip() if isinstance(data.get("body"), str) else ""
+    if notes:
+        rel["notes"] = notes
+    return rel
 
 
 def latest_release(name, get=http_json):
@@ -552,12 +634,684 @@ def run(install, games, latest=latest_release, update=update_one, running=wow_ru
                 log(f"add-ons: {game.name}/{name} not updated: {type(e).__name__}: {e}")
                 continue
             g["updated"].append(f"{name} to {new}")
+            snippet = format_release_notes(rel.get("notes") or "")
+            if snippet:
+                g.setdefault("notes", {})[name] = {"version": new, "text": snippet}
             if name in BASE_ADDONS:
                 updated_base = True
             log(f"add-ons: updated {game.name}/{name} to {new}")
         if g["waiting"]:
             log(f"add-ons: {game.name}: waiting for WoW to close: {', '.join(g['waiting'])}")
     return {"games": out, "updated_base": updated_base, "errors": errors}
+
+
+# --------------------------------------------------------------------------
+# Catalog discovery, missing/new add-on detection, ignore list, fresh install
+# --------------------------------------------------------------------------
+
+def game_for_addon(name):
+    """Which WoW game folder an add-on belongs to ('_retail_' or '_forever_'), or None."""
+    if not name or not NAME_RE.match(name):
+        return None
+    if name.startswith("SpeakStone_Forever_"):
+        return "_forever_"
+    return "_retail_"
+
+
+def friendly_name(name):
+    """Plain-English label for an add-on folder name."""
+    if name in FRIENDLY_NAMES:
+        return FRIENDLY_NAMES[name]
+    s = name
+    for prefix in ("SpeakStone_Pack_", "SpeakStone_Forever_"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    s = s.replace("_", " ")
+    s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)
+    return s
+
+
+def _sort_catalog_names(names):
+    return sorted(set(names), key=lambda n: (n not in BASE_ADDONS, n))
+
+
+def fetch_catalog(get=http_json):
+    """Ask GitHub once for all public SpeakStone add-on repos under OWNER. -> {'_retail_': [...], '_forever_': [...]}."""
+    data = get(REPOS_API.format(owner=OWNER))
+    if not isinstance(data, list):
+        raise UpdateError("could not read the add-on list from GitHub")
+    cat = {g: [] for g in SUPPORTED_GAMES}
+    for repo in data:
+        if not isinstance(repo, dict):
+            continue
+        if repo.get("archived") or repo.get("disabled"):
+            continue
+        name = repo.get("name") or ""
+        if not NAME_RE.match(name) or name in RETIRED_ADDONS:
+            continue
+        game = game_for_addon(name)
+        if game in cat:
+            cat[game].append(name)
+    return {g: _sort_catalog_names(v) for g, v in cat.items()}
+
+
+def catalog_or_fallback(get=http_json):
+    """Live GitHub catalog, or the built-in KNOWN_ADDONS list if GitHub cannot be reached. -> (catalog, from_github)."""
+    try:
+        cat = fetch_catalog(get=get)
+        if any(cat.values()):
+            return cat, True
+    except UpdateError:
+        pass
+    return {g: list(v) for g, v in KNOWN_ADDONS.items()}, False
+
+
+def _get_setting(st, key, default=None):
+    if st is None:
+        return default
+    try:
+        return st[key]
+    except KeyError:
+        return default
+
+
+def ignored_for(st, game_name):
+    """Set of add-on names ignored for `game_name`."""
+    raw = _get_setting(st, "ignored_addons", {}) or {}
+    if not isinstance(raw, dict):
+        return set()
+    vals = raw.get(game_name) or []
+    return {str(v) for v in vals if isinstance(v, str)}
+
+
+def ignore_addons(st, game_name, names):
+    """Mark one or more add-ons as ignored for `game_name` so they no longer alert."""
+    raw = _get_setting(st, "ignored_addons", {}) or {}
+    updated = {k: list(v) for k, v in raw.items() if isinstance(v, (list, tuple, set))}
+    cur = set(updated.get(game_name) or [])
+    cur.update(n for n in names if isinstance(n, str) and NAME_RE.match(n))
+    updated[game_name] = sorted(cur)
+    st["ignored_addons"] = updated
+    return updated[game_name]
+
+
+def unignore_addons(st, game_name, names):
+    """Remove one or more add-ons from the ignore list for `game_name`."""
+    raw = _get_setting(st, "ignored_addons", {}) or {}
+    updated = {k: list(v) for k, v in raw.items() if isinstance(v, (list, tuple, set))}
+    cur = set(updated.get(game_name) or [])
+    cur.difference_update(names)
+    if cur:
+        updated[game_name] = sorted(cur)
+    else:
+        updated.pop(game_name, None)
+    st["ignored_addons"] = updated
+    return updated.get(game_name, [])
+
+
+def format_bytes(n):
+    """Human-readable byte size (e.g. '412 MB', '2.1 GB')."""
+    n = max(0, int(n or 0))
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f} GB"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.0f} MB"
+    if n >= 1_000:
+        return f"{n / 1_000:.0f} KB"
+    return f"{n} B"
+
+
+def format_release_notes(body, max_lines=4, max_chars=300):
+    """Short plain-text excerpt from a GitHub release body."""
+    if not body or not isinstance(body, str):
+        return ""
+    lines = []
+    for raw in body.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("<!--"):
+            continue
+        s = re.sub(r"^#+\s*", "", s)
+        s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)   # markdown links -> label
+        lines.append(s)
+        if len(lines) >= max_lines:
+            break
+    out = "\n".join(lines).strip()
+    if len(out) > max_chars:
+        out = out[:max_chars - 1].rstrip() + "…"
+    return out
+
+
+def preset_addons(game_name, preset_key, catalog=None):
+    """Return the ordered list of add-on names for a preset ('starter' or 'full') in `game_name`."""
+    cat = list((catalog or {}).get(game_name) or KNOWN_ADDONS.get(game_name, ()))
+    for key, _title, _desc, members in PRESETS.get(game_name, ()):
+        if key == preset_key:
+            if members is None:
+                return _sort_catalog_names(cat)
+            allowed = set(cat)
+            return _sort_catalog_names([m for m in members if m in allowed] or list(members))
+    return []
+
+
+def folder_size(path):
+    """Total bytes on disk under `path` (best effort, never follows symlinks)."""
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path, followlinks=False):
+            for fn in files:
+                try:
+                    total += os.lstat(os.path.join(root, fn)).st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def detect_retired(game):
+    """Return [(retired_name, (replacement_names...))] for retired SpeakStone packs present in `game` (ignoring dev copies)."""
+    found = []
+    addons_dir = game / "Interface" / "AddOns"
+    for name, replacements in sorted(RETIRED_REPLACEMENTS.items()):
+        folder = addons_dir / name
+        if os.path.lexists(folder) and not dev_reason(folder) and folder.is_dir():
+            found.append((name, tuple(replacements)))
+    return found
+
+
+def check_health(game):
+    """Inspect installed SpeakStone add-ons in `game` for broken/incomplete installs (skipping dev folders).
+    -> list of {"addon", "code", "message", "fix"}."""
+    issues = []
+    gname = game.name
+    if gname not in SUPPORTED_GAMES:
+        return issues
+    rows = installed_addons(game)
+    base_name = BASE_FOR_GAME[gname]
+    base_ver = None
+    max_pack_ver = None
+    has_non_dev_pack = False
+    for name, folder, version, reason in rows:
+        if reason:
+            continue                                       # never flag dev/git/linked folders
+        if name == base_name:
+            base_ver = version
+        else:
+            has_non_dev_pack = True
+        toc = folder / f"{name}.toc"
+        if not toc.is_file() or parse_version(version) is None:
+            issues.append({
+                "addon": name,
+                "code": "missing_toc",
+                "message": f"{friendly_name(name)}: missing or unreadable .toc file",
+                "fix": "reinstall",
+            })
+            continue
+        if name != base_name:
+            if max_pack_ver is None or is_newer(version, max_pack_ver):
+                max_pack_ver = version
+            sounds = folder / "Sounds"
+            has_audio = False
+            try:
+                if sounds.is_dir():
+                    has_audio = any(
+                        p.is_file() and p.suffix.lower() in (".ogg", ".wav", ".mp3")
+                        for p in sounds.iterdir()
+                    )
+            except OSError:
+                has_audio = False
+            if not has_audio:
+                issues.append({
+                    "addon": name,
+                    "code": "empty_sounds",
+                    "message": f"{friendly_name(name)}: Sounds folder is missing or empty",
+                    "fix": "reinstall",
+                })
+    all_names = {n for n, *_ in rows}
+    if has_non_dev_pack and base_name not in all_names:
+        issues.insert(0, {
+            "addon": base_name,
+            "code": "missing_base",
+            "message": f"{friendly_name(base_name)} is missing (voice packs need it to play)",
+            "fix": "install",
+        })
+    elif base_ver and max_pack_ver and is_newer(max_pack_ver, base_ver):
+        # Packs >= 6.1.1 store split long lines that older base add-ons cannot play
+        if parse_version(base_ver) and parse_version(base_ver) < (6, 1, 1) and parse_version(max_pack_ver) >= (6, 1, 1):
+            msg = f"{friendly_name(base_name)} v{base_ver} is older than packs (v{max_pack_ver}) — long lines will not play"
+        else:
+            msg = f"{friendly_name(base_name)} v{base_ver} is older than installed packs (v{max_pack_ver})"
+        issues.insert(0, {
+            "addon": base_name,
+            "code": "outdated_base",
+            "message": msg,
+            "fix": "update",
+        })
+    return issues
+
+
+def detect_catalog_changes(games, catalog, prev_state=None, ignored=None):
+    """Compare installed add-ons in each supported game folder against `catalog`.
+    First time a game's catalog is seen: seeds `seen_catalog` so existing packs show as missing/available, not 'new'.
+    Later runs: any newly published repo not yet installed or ignored is flagged in `new_addons`.
+    -> {"games": {game_name: {"missing": [...], "new_addons": [...], "missing_base": bool, "available": [...],
+                              "retired": [...]}},
+        "seen_catalog": {game_name: [...]}}."""
+    prev_state = prev_state or {}
+    ignored = ignored or {}
+    prev_seen_map = prev_state.get("seen_catalog") or {}
+    prev_games = prev_state.get("games") or {}
+    seen_catalog = {k: list(v) for k, v in prev_seen_map.items() if isinstance(v, list)}
+    out = {}
+    for game in games:
+        gname = game.name
+        if gname not in SUPPORTED_GAMES:
+            continue
+        inst = {name for name, *_ in installed_addons(game)}
+        ign = set(ignored.get(gname) or [])
+        avail = _sort_catalog_names(catalog.get(gname) or [])
+        prev_seen = set(prev_seen_map.get(gname) or [])
+        prev_new = set((prev_games.get(gname) or {}).get("new_addons") or [])
+        if prev_seen:
+            just_found = [n for n in avail if n not in prev_seen and n not in inst and n not in ign]
+        else:
+            just_found = []
+        new_list = [n for n in avail if (n in prev_new or n in just_found) and n not in inst and n not in ign]
+        missing_list = [n for n in avail if n not in inst and n not in ign and n not in new_list]
+        base = BASE_FOR_GAME[gname]
+        missing_base = (base not in inst) and (base not in ign)
+        retired_list = [name for name, _rep in detect_retired(game)]
+        seen_catalog[gname] = sorted(prev_seen | set(avail))
+        out[gname] = {
+            "missing": missing_list,
+            "new_addons": new_list,
+            "missing_base": missing_base,
+            "available": avail,
+            "retired": retired_list,
+        }
+    return {"games": out, "seen_catalog": seen_catalog}
+
+
+def addon_alerts(install, st=None, state=None):
+    """Read saved catalog state + settings (no network) and return active missing/new/retired add-on alerts.
+    -> {"missing_base": [(gname, base)], "missing": {gname: [...]}, "new": {gname: [...]},
+        "retired": {gname: [...]}, "summary": str, "fingerprint": str}."""
+    from . import wowtext
+    state = load_state(install) if state is None else state
+    detect_missing = bool(_get_setting(st, "detect_missing_addons", True))
+    detect_new = bool(_get_setting(st, "detect_new_addons", True))
+    missing_base, missing, new_map, retired_map = [], {}, {}, {}
+    games = state.get("games") or {}
+    for gname in sorted(games):
+        if gname not in SUPPORTED_GAMES:
+            continue
+        g = games[gname] or {}
+        ign = ignored_for(st, gname)
+        if detect_new:
+            n_list = [n for n in (g.get("new_addons") or []) if n not in ign]
+            if n_list:
+                new_map[gname] = n_list
+        if detect_missing:
+            m_list = [n for n in (g.get("missing") or []) if n not in ign]
+            if m_list:
+                missing[gname] = m_list
+            base = BASE_FOR_GAME[gname]
+            if g.get("missing_base") and base not in ign:
+                missing_base.append((gname, base))
+        if detect_missing or detect_new:
+            r_list = [n for n in (g.get("retired") or []) if n not in ign]
+            if r_list:
+                retired_map[gname] = r_list
+    parts = []
+    if missing_base:
+        gnames = ", ".join(wowtext.GAME_NAMES.get(g, g) for g, _ in missing_base)
+        parts.append(f"SpeakStone not installed in {gnames}")
+    total_retired = sum(len(v) for v in retired_map.values())
+    if total_retired:
+        parts.append(f"{total_retired} retired pack{'s' if total_retired != 1 else ''} to replace")
+    total_new = sum(len(v) for v in new_map.values())
+    if total_new:
+        parts.append(f"{total_new} new add-on{'s' if total_new != 1 else ''} available")
+    elif not missing_base and not total_retired:
+        total_missing = sum(len(v) for v in missing.values())
+        if total_missing:
+            parts.append(f"{total_missing} add-on{'s' if total_missing != 1 else ''} available to install")
+    summary = "; ".join(parts)
+    fp_data = {"b": missing_base, "m": missing, "n": new_map, "r": retired_map}
+    fingerprint = json.dumps(fp_data, sort_keys=True) if parts else ""
+    return {
+        "missing_base": missing_base,
+        "missing": missing,
+        "new": new_map,
+        "retired": retired_map,
+        "summary": summary,
+        "fingerprint": fingerprint,
+    }
+
+
+def preview_install(install, game, names, latest=latest_release, ensure_base=True):
+    """Fetch release metadata and disk space before downloading anything.
+    -> {"items": [{"name", "version", "size", "notes", "release"}], "problems": [...],
+        "total_bytes": int, "needed_bytes": int, "free_bytes": int or None, "enough_space": bool}."""
+    valid, seen = [], set()
+    for n in names:
+        if n not in seen and NAME_RE.match(n or ""):
+            seen.add(n)
+            valid.append(n)
+    already = {n for n, *_ in installed_addons(game)}
+    base = BASE_FOR_GAME.get(game.name)
+    if ensure_base and base and base not in already and base not in seen and any(n != base for n in valid):
+        valid.insert(0, base)
+        seen.add(base)
+    valid.sort(key=lambda n: (n not in BASE_ADDONS, n))
+    items, problems = [], []
+    for name in valid:
+        if name in already:
+            continue
+        try:
+            rel = latest(name)
+        except UpdateError as e:
+            problems.append(f"{name}: {e}")
+            continue
+        if rel is None:
+            problems.append(f"{name}: no release on GitHub yet")
+            continue
+        items.append({
+            "name": name,
+            "version": rel["version"],
+            "size": rel["size"],
+            "notes": format_release_notes(rel.get("notes") or ""),
+            "release": rel,
+        })
+    total_bytes = sum(i["size"] for i in items)
+    largest = max((i["size"] for i in items), default=0)
+    # Final unpacked audio is ~1x zip size + staging headroom for the largest single zip
+    needed_bytes = total_bytes + largest + (50_000_000 if items else 0)
+    free_bytes = None
+    try:
+        probe = game if game.exists() else Path(install)
+        free_bytes = shutil.disk_usage(probe).free
+    except OSError:
+        pass
+    enough_space = True if free_bytes is None else free_bytes >= needed_bytes
+    return {
+        "items": items,
+        "problems": problems,
+        "total_bytes": total_bytes,
+        "needed_bytes": needed_bytes,
+        "free_bytes": free_bytes,
+        "enough_space": enough_space,
+    }
+
+
+def install_one(install, game, name, release, running=wow_running_in, download=http_download,
+                log=lambda s: None):
+    """Download, verify and move a brand-new add-on into Interface/AddOns/<name>. Raises UpdateError. -> version."""
+    if not NAME_RE.match(name or ""):
+        raise UpdateError(f"{name!r} is not a SpeakStone add-on")
+    addons_dir = game / "Interface" / "AddOns"
+    target = addons_dir / name
+    if os.path.lexists(target):
+        reason = dev_reason(target)
+        if reason:
+            raise UpdateError(f"{name} is {reason} and cannot be touched")
+        raise UpdateError(f"{name} is already installed")
+    if running(game):
+        raise UpdateError("WoW is running; close it before installing add-ons")
+    addons_dir.mkdir(parents=True, exist_ok=True)
+    root = stage_root(install, game)
+    job = root / f"install-{name}-{os.getpid()}-{int(time.time())}"
+    job.mkdir(parents=True, exist_ok=False)
+    try:
+        (job / JOB_NAME).write_text(json.dumps({"addons": str(addons_dir), "name": name}), encoding="utf-8")
+        need = release["size"] * 2 + 50_000_000
+        try:
+            if shutil.disk_usage(job).free < need:
+                raise UpdateError("not enough free disk space")
+        except OSError:
+            pass
+        zpath = job / f"{name}.zip"
+        got = download(release["url"], zpath, release["size"])
+        if got != release["size"] or zpath.stat().st_size != release["size"]:
+            raise UpdateError("the download is not the size GitHub said")
+        infos = check_zip(zpath, name, release["version"])
+        unpack(zpath, infos, job / "new")
+        zpath.unlink()
+        if running(game):
+            raise UpdateError("WoW was started; will install when it is closed")
+        if os.path.lexists(target):
+            raise UpdateError(f"{name} appeared while downloading")
+        try:
+            os.rename(job / "new" / name, target)
+        except OSError as e:
+            raise UpdateError(f"could not move the new add-on in ({type(e).__name__})") from None
+        return release["version"]
+    finally:
+        _rmtree(job)
+        if root.name == GAME_STAGE_NAME:
+            try:
+                root.rmdir()
+            except OSError:
+                pass
+
+
+def _update_state_after_install(install, game_name, installed_names, notes_map=None):
+    """Remove newly installed add-ons from saved missing/new lists and store any release notes."""
+    if not installed_names and not notes_map:
+        return
+    try:
+        st = load_state(install)
+        games = st.setdefault("games", {})
+        g = games.get(game_name)
+        if not isinstance(g, dict):
+            return
+        done = set(installed_names or ())
+        if "missing" in g:
+            g["missing"] = [n for n in g["missing"] if n not in done]
+        if "new_addons" in g:
+            g["new_addons"] = [n for n in g["new_addons"] if n not in done]
+        if BASE_FOR_GAME.get(game_name) in done:
+            g["missing_base"] = False
+        if notes_map:
+            g.setdefault("notes", {}).update(notes_map)
+        save_state(install, st)
+    except OSError:
+        pass
+
+
+def install_addons(install, game, names, latest=latest_release, installer=install_one,
+                   running=wow_running_in, ensure_base=True, releases=None, log=lambda s: None):
+    """Install one or more SpeakStone add-ons into `game` (base add-on first; packs wait if base fails).
+    `releases`: optional {name: release_dict} already fetched by preview_install().
+    -> {"installed": [...], "waiting": [...], "problems": [...], "installed_base": bool, "notes": {name: ...}}."""
+    valid = []
+    seen = set()
+    for n in names:
+        if n not in seen and NAME_RE.match(n or ""):
+            seen.add(n)
+            valid.append(n)
+    already = {n for n, *_ in installed_addons(game)}
+    base = BASE_FOR_GAME.get(game.name)
+    if ensure_base and base and base not in already and base not in seen and any(n != base for n in valid):
+        valid.insert(0, base)
+        seen.add(base)
+    valid.sort(key=lambda n: (n not in BASE_ADDONS, n))
+    out = {"installed": [], "waiting": [], "problems": [], "installed_base": False, "notes": {}}
+    installed_names = []
+    base_blocked = False
+    releases = releases or {}
+    for name in valid:
+        if name in already:
+            continue
+        if name not in BASE_ADDONS and base_blocked:
+            out["waiting"].append(f"{name} (after the base add-on)")
+            continue
+        if running(game):
+            out["waiting"].append(name)
+            if name in BASE_ADDONS:
+                base_blocked = True
+            continue
+        try:
+            rel = releases[name] if name in releases else latest(name)
+        except UpdateError as e:
+            out["problems"].append(f"{name}: {e}")
+            if name in BASE_ADDONS:
+                base_blocked = True
+            continue
+        if rel is None:
+            out["problems"].append(f"{name}: no release on GitHub yet")
+            if name in BASE_ADDONS:
+                base_blocked = True
+            continue
+        log(f"add-ons: installing {game.name}/{name} {rel['version']}")
+        try:
+            ver = installer(install, game, name, rel, running=running, log=log)
+        except UpdateError as e:
+            out["problems"].append(f"{name}: {e}")
+            if name in BASE_ADDONS:
+                base_blocked = True
+            log(f"add-ons: {game.name}/{name} not installed: {e}")
+            continue
+        except Exception as e:
+            out["problems"].append(f"{name}: {type(e).__name__}")
+            if name in BASE_ADDONS:
+                base_blocked = True
+            log(f"add-ons: {game.name}/{name} not installed: {type(e).__name__}: {e}")
+            continue
+        out["installed"].append(f"{name} {ver}")
+        installed_names.append(name)
+        snippet = format_release_notes(rel.get("notes") or "")
+        if snippet:
+            out["notes"][name] = {"version": ver, "text": snippet}
+        if name in BASE_ADDONS:
+            out["installed_base"] = True
+        log(f"add-ons: installed {game.name}/{name} {ver}")
+    _update_state_after_install(install, game.name, installed_names, out["notes"])
+    return out
+
+
+def uninstall_one(game, name, running=wow_running_in):
+    """Remove one SpeakStone add-on folder from `game` (never touches dev/git/linked folders, WoW must be closed).
+    -> bytes freed. Raises UpdateError."""
+    if not NAME_RE.match(name or ""):
+        raise UpdateError(f"{name!r} is not a SpeakStone add-on")
+    folder = game / "Interface" / "AddOns" / name
+    if not os.path.lexists(folder):
+        raise UpdateError(f"{name} is not installed")
+    reason = dev_reason(folder)
+    if reason:
+        raise UpdateError(f"{name} is {reason} and cannot be removed")
+    if running(game):
+        raise UpdateError("WoW is running; close it before removing add-ons")
+    freed = folder_size(folder)
+    try:
+        shutil.rmtree(folder)
+    except OSError as e:
+        raise UpdateError(f"could not remove {name} ({type(e).__name__})") from None
+    return freed
+
+
+def uninstall_addons(install, game, names, st=None, running=wow_running_in, auto_ignore=True, log=lambda s: None):
+    """Uninstall one or more SpeakStone add-ons from `game`, optionally adding them to `ignored_addons` so they do
+    not immediately re-alert as missing. -> {"removed": [...], "problems": [...], "freed_bytes": int}."""
+    out = {"removed": [], "problems": [], "freed_bytes": 0}
+    removed_names = []
+    for name in names:
+        try:
+            freed = uninstall_one(game, name, running=running)
+        except UpdateError as e:
+            out["problems"].append(f"{name}: {e}")
+            continue
+        out["removed"].append(name)
+        out["freed_bytes"] += freed
+        removed_names.append(name)
+        log(f"add-ons: removed {game.name}/{name} ({format_bytes(freed)} freed)")
+    if removed_names and auto_ignore and st is not None:
+        ignore_addons(st, game.name, removed_names)
+    return out
+
+
+def repair_addons(install, game, issues, latest=latest_release, installer=install_one,
+                  updater=update_one, running=wow_running_in, log=lambda s: None):
+    """Repair health issues reported by `check_health(game)` while WoW is closed.
+    -> {"repaired": [...], "waiting": [...], "problems": [...]}."""
+    out = {"repaired": [], "waiting": [], "problems": []}
+    if running(game):
+        out["waiting"] = [i["addon"] for i in issues]
+        return out
+    seen = set()
+    ordered = sorted(issues, key=lambda i: (i["addon"] not in BASE_ADDONS, i["addon"]))
+    for issue in ordered:
+        name = issue["addon"]
+        if name in seen or not NAME_RE.match(name or ""):
+            continue
+        seen.add(name)
+        folder = game / "Interface" / "AddOns" / name
+        if os.path.lexists(folder) and dev_reason(folder):
+            out["problems"].append(f"{name}: {dev_reason(folder)}")
+            continue
+        try:
+            rel = latest(name)
+        except UpdateError as e:
+            out["problems"].append(f"{name}: {e}")
+            continue
+        if rel is None:
+            out["problems"].append(f"{name}: no release on GitHub yet")
+            continue
+        try:
+            if not os.path.lexists(folder):
+                ver = installer(install, game, name, rel, running=running, log=log)
+            else:
+                ver = updater(install, game, name, folder, rel, running=running, log=log)
+        except UpdateError as e:
+            out["problems"].append(f"{name}: {e}")
+            continue
+        out["repaired"].append(f"{name} ({ver})")
+        log(f"add-ons: repaired {game.name}/{name} ({ver})")
+    _update_state_after_install(install, game.name, [r.split(" ")[0] for r in out["repaired"]])
+    return out
+
+
+def replace_retired(install, game, retired_pairs=None, latest=latest_release, installer=install_one,
+                    running=wow_running_in, log=lambda s: None):
+    """For each retired pack in `game`: install any missing replacement packs first, then remove the retired folder.
+    -> {"installed": [...], "removed": [...], "waiting": [...], "problems": [...], "freed_bytes": int}."""
+    pairs = detect_retired(game) if retired_pairs is None else list(retired_pairs)
+    out = {"installed": [], "removed": [], "waiting": [], "problems": [], "freed_bytes": 0}
+    if not pairs:
+        return out
+    if running(game):
+        out["waiting"] = [old for old, _rep in pairs]
+        return out
+    for old_name, replacements in pairs:
+        inst_res = install_addons(install, game, list(replacements), latest=latest, installer=installer,
+                                  running=running, ensure_base=True, log=log)
+        out["installed"].extend(inst_res["installed"])
+        out["waiting"].extend(inst_res["waiting"])
+        out["problems"].extend(inst_res["problems"])
+        if inst_res["problems"] or inst_res["waiting"]:
+            continue                                       # keep the old pack until replacements succeeded
+        try:
+            freed = uninstall_one(game, old_name, running=running)
+        except UpdateError as e:
+            out["problems"].append(f"{old_name}: {e}")
+            continue
+        out["removed"].append(old_name)
+        out["freed_bytes"] += freed
+        log(f"add-ons: replaced retired {game.name}/{old_name} ({format_bytes(freed)} freed)")
+    # Clear retired list in saved state for any removed pack
+    if out["removed"]:
+        try:
+            st = load_state(install)
+            g = (st.get("games") or {}).get(game.name)
+            if isinstance(g, dict) and "retired" in g:
+                gone = set(out["removed"])
+                g["retired"] = [r for r in g["retired"] if r not in gone]
+                save_state(install, st)
+        except OSError:
+            pass
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -656,7 +1410,8 @@ def _unlock_file(fh):
     fh.close()
 
 
-def check_and_update(install, wow_folder="", roots=None, log=lambda s: None, **kw):
+def check_and_update(install, wow_folder="", roots=None, log=lambda s: None,
+                     update_installed=True, check_catalog=False, catalog_get=http_json, ignored=None, **kw):
     """One full run, saved to the state file. -> the run's result, or None when another run is in progress."""
     from . import wowtext
     if not _RUN_LOCK.acquire(blocking=False):
@@ -667,9 +1422,48 @@ def check_and_update(install, wow_folder="", roots=None, log=lambda s: None, **k
         return None
     try:
         games = wowtext.find_games(roots if roots is not None else wowtext.candidate_roots(wow_folder or None))
-        res = run(install, games, log=log, **kw)
-        state = {"last_check": time.time(), "errors": res["errors"],
-                 "waiting": sum(len(g["waiting"]) for g in res["games"].values()), "games": res["games"]}
+        prev = load_state(install)
+        if update_installed:
+            res = run(install, games, log=log, **kw)
+        else:
+            res = {"games": {g.name: {"folder": str(g), "updated": [], "waiting": [], "skipped": [],
+                                      "problems": [], "checked": 0} for g in games},
+                   "updated_base": False, "errors": 0}
+        state = {
+            "last_check": time.time(),
+            "errors": res["errors"],
+            "waiting": sum(len(g["waiting"]) for g in res["games"].values()),
+            "games": res["games"],
+        }
+        if prev.get("seen_catalog"):
+            state["seen_catalog"] = prev["seen_catalog"]
+        if prev.get("last_notified"):
+            state["last_notified"] = prev["last_notified"]
+        if check_catalog:
+            cat, from_gh = catalog_or_fallback(get=catalog_get)
+            det = detect_catalog_changes(games, cat, prev_state=prev, ignored=ignored)
+            state["seen_catalog"] = det["seen_catalog"]
+            state["catalog_live"] = from_gh
+            for gname, info in det["games"].items():
+                g = state["games"].setdefault(gname, {"folder": "", "updated": [], "waiting": [],
+                                                      "skipped": [], "problems": [], "checked": 0})
+                g.update(info)
+        else:
+            # Preserve any previously detected missing/new/retired info when running an update-only pass
+            prev_games = prev.get("games") or {}
+            for gname, g in state["games"].items():
+                pg = prev_games.get(gname) or {}
+                for k in ("missing", "new_addons", "missing_base", "available", "retired"):
+                    if k in pg:
+                        g[k] = pg[k]
+        # Preserve cached release notes across runs (merging any newly updated ones on top)
+        prev_games = prev.get("games") or {}
+        for gname, g in state["games"].items():
+            prev_notes = (prev_games.get(gname) or {}).get("notes")
+            if isinstance(prev_notes, dict) and prev_notes:
+                merged_notes = dict(prev_notes)
+                merged_notes.update(g.get("notes") or {})
+                g["notes"] = merged_notes
         try:
             save_state(install, state)
         except OSError:
@@ -680,14 +1474,75 @@ def check_and_update(install, wow_folder="", roots=None, log=lambda s: None, **k
         _RUN_LOCK.release()
 
 
-def maybe_update(install, settings, log=lambda s: None, now=None, runner=check_and_update):
+def scan_catalog(install, wow_folder="", roots=None, ignored=None, catalog_get=http_json, log=lambda s: None):
+    """Fetch the catalog and record missing/new add-ons without downloading any updates. -> state dict or None."""
+    res = check_and_update(install, wow_folder=wow_folder, roots=roots, log=log,
+                           update_installed=False, check_catalog=True, catalog_get=catalog_get, ignored=ignored)
+    return load_state(install) if res is not None else None
+
+
+def maybe_update(install, settings, log=lambda s: None, now=None, runner=check_and_update, on_alert=None,
+                 auto_installer=install_addons):
     """For the background loop: run when the setting is on and a look is due. -> True when a base add-on was replaced
     (its WorkerReceipt.lua is then the empty shipped one, so the WoW-text send should run straight after)."""
-    if not settings["update_addons"] or not due(load_state(install), now):
+    upd_on = bool(_get_setting(settings, "update_addons", True))
+    det_missing = bool(_get_setting(settings, "detect_missing_addons", True))
+    det_new = bool(_get_setting(settings, "detect_new_addons", True))
+    auto_new = bool(_get_setting(settings, "auto_install_new_addons", False))
+    want_catalog = det_missing or det_new or auto_new
+    if runner is not check_and_update:
+        if not upd_on or not due(load_state(install), now):
+            return False
+        res = runner(install, settings["wow_folder"], log=log)
+        if res is None:
+            return False
+        n = sum(len(g["updated"]) for g in res["games"].values())
+        log(f"add-ons: checked, {n} updated" + (f", {res['errors']} problems" if res["errors"] else ""))
+        return bool(res["updated_base"])
+    if not (upd_on or want_catalog) or not due(load_state(install), now):
         return False
-    res = runner(install, settings["wow_folder"], log=log)
+    res = runner(install, settings["wow_folder"], log=log,
+                 update_installed=upd_on, check_catalog=want_catalog,
+                 ignored=_get_setting(settings, "ignored_addons", {}))
     if res is None:
         return False
     n = sum(len(g["updated"]) for g in res["games"].values())
-    log(f"add-ons: checked, {n} updated" + (f", {res['errors']} problems" if res["errors"] else ""))
+    if upd_on:
+        log(f"add-ons: checked, {n} updated" + (f", {res['errors']} problems" if res["errors"] else ""))
+    if auto_new:
+        st_cur = load_state(install)
+        auto_done = []
+        for gname, g in (st_cur.get("games") or {}).items():
+            if gname not in SUPPORTED_GAMES or g.get("missing_base"):
+                continue                                   # only auto-install into games where SpeakStone is installed
+            ign = ignored_for(settings, gname)
+            to_get = [x for x in (g.get("new_addons") or []) if x not in ign]
+            folder = g.get("folder")
+            if to_get and folder:
+                ires = auto_installer(install, Path(folder), to_get, ensure_base=False, log=log)
+                auto_done.extend(ires.get("installed") or [])
+        if auto_done:
+            msg = f"Auto-installed {len(auto_done)} new add-on{'s' if len(auto_done) != 1 else ''}: " + ", ".join(auto_done[:3])
+            log(f"add-ons: {msg}")
+            if on_alert:
+                try:
+                    on_alert(msg)
+                except Exception:
+                    pass
+    if det_missing or det_new:
+        alerts = addon_alerts(install, settings)
+        if alerts["summary"]:
+            st = load_state(install)
+            if alerts["fingerprint"] != st.get("last_notified"):
+                st["last_notified"] = alerts["fingerprint"]
+                try:
+                    save_state(install, st)
+                except OSError:
+                    pass
+                log(f"add-ons: {alerts['summary']}")
+                if on_alert:
+                    try:
+                        on_alert(alerts["summary"])
+                    except Exception:
+                        pass
     return bool(res["updated_base"])

@@ -1,4 +1,5 @@
 """CLI settings (the worker key is NOT here: it lives in the worker's own config, written by `net_worker.py init`)."""
+import copy
 import json
 import os
 import re
@@ -20,6 +21,10 @@ DEFAULTS = {
     "auto_update": True,        # fetch and install a newer release by itself; off = only say one is available
     "send_wow_text": True,      # the service sends the add-on's captured quest/gossip/book text from WoW (wowtext.py)
     "update_addons": True,      # keep the SpeakStone add-ons already installed in WoW up to date (addons.py)
+    "detect_missing_addons": True,  # alert when a supported WoW folder is missing SpeakStone or voice packs
+    "detect_new_addons": True,      # alert when a newly published SpeakStone add-on or voice pack appears
+    "auto_install_new_addons": False,  # opt-in: install newly published add-ons automatically into games with SpeakStone
+    "ignored_addons": {},           # {game folder name: [add-on name, ...]} ignored from missing/new alerts
     "wow_folder": "",           # WoW install folder, when it is not in a usual place; blank = look for it
     "wow_text_on_v2": False,    # internal: the one-time switch-on of send_wow_text (owner 2026-11-24) has been done
     "make_lines": True,         # lend the graphics card: make voice lines from the shared queue when the PC is idle
@@ -41,7 +46,7 @@ _HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 class Settings:
     def __init__(self, path=None):
         self.path = Path(path) if path else data_dir() / "cli.json"
-        self.data = dict(DEFAULTS)
+        self.data = copy.deepcopy(DEFAULTS)
         d = None
         try:
             d = json.loads(self.path.read_text(encoding="utf-8"))

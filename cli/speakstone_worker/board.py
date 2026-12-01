@@ -43,30 +43,35 @@ def banner():
     return t
 
 
-def menu_screen(service_installed=False, update_version=None, label=""):
+def menu_screen(service_installed=False, update_version=None, label="", addon_alert=""):
     t = Text()
     t.append_text(banner())
     t.append("\n  " + TAGLINE + "\n", style=PARCH)
     t.append(f"  {APP_NAME} {__version__}" + (f" - {label}" if label else "") + "\n\n", style=DIM)
-    items = [("1", "Start now", ""), ("2", "Uninstall the service" if service_installed else "Install as a service",
-                                      "" if service_installed else "(runs when your PC is idle)"),
-             ("3", "Settings", ""), ("4", "Send my captured WoW text", "(quest, gossip and book text with no voice yet)")]
+    items = [("1", "Start now", "", DIM),
+             ("2", "Uninstall the service" if service_installed else "Install as a service",
+              "" if service_installed else "(runs when your PC is idle)", DIM),
+             ("3", "Settings", "", DIM),
+             ("4", "Send my captured WoW text", "(quest, gossip and book text with no voice yet)", DIM),
+             ("5", "Manage SpeakStone add-ons",
+              f"({addon_alert})" if addon_alert else "(install, update, or ignore)",
+              AMBER if addon_alert else DIM)]
     if update_version:
-        items.append(("U", "Update now", f"(version {update_version} is available)"))
-    items.append(("Q", "Quit", ""))
-    for k, label, note in items:
+        items.append(("U", "Update now", f"(version {update_version} is available)", DIM))
+    items.append(("Q", "Quit", "", DIM))
+    for k, label, note, note_style in items:
         t.append(f"  [{k}] ", style=GOLD)
         t.append(label, style=BIG)
         if note:
-            t.append(" " + note, style=DIM)
+            t.append(" " + note, style=note_style)
         t.append("\n")
     t.append("\n  > ", style=GOLD)
     return t
 
 
-def menu_panel(service_installed=False, update_version=None, label=""):
+def menu_panel(service_installed=False, update_version=None, label="", addon_alert=""):
     """The whole menu as ONE panel, printed once; then a single key is read."""
-    return Panel(menu_screen(service_installed, update_version, label), title=f"[{GOLD}]MENU[/]", title_align="left", border_style=GOLD,
+    return Panel(menu_screen(service_installed, update_version, label, addon_alert), title=f"[{GOLD}]MENU[/]", title_align="left", border_style=GOLD,
                  box=box.SQUARE, style=f"on {BG}", padding=(0, 1))
 
 

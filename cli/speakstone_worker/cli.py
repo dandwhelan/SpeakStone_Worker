@@ -622,7 +622,29 @@ def wow_survey_view(install, st, surveyor=wowtext.survey):
                 waiting = "[dim]test realm, never sent[/]"
             else:
                 waiting = f"[{board.GOLD}]{wait}[/]" if wait else "[green]0[/]"
-        cell = _addon_update_cell(games.get(r["game"])) if r["addons"] and st["update_addons"] else "[dim]-[/]"
+        if r["addons"] and st["update_addons"]:
+            cell = _addon_update_cell(games.get(r["game"]))
+        elif not r["addons"] and _setting(st, "detect_missing_addons", True):
+            base_name = addons.BASE_FOR_GAME.get(r["game"], "")
+            if base_name and base_name in addons.ignored_for(st, r["game"]):
+                cell = "[dim]ignored[/]"
+            else:
+                cell = f"[{board.AMBER}]base missing[/]"
+        else:
+            cell = "[dim]-[/]"
+        g_upd = games.get(r["game"]) or {}
+        ign = addons.ignored_for(st, r["game"])
+        extra = []
+        if _setting(st, "detect_new_addons", True):
+            n_new = sum(1 for n in (g_upd.get("new_addons") or []) if n not in ign)
+            if n_new:
+                extra.append(f"[{board.GOLD}]{n_new} new[/]")
+        if _setting(st, "detect_missing_addons", True) and r["addons"]:
+            n_miss = sum(1 for n in (g_upd.get("missing") or []) if n not in ign)
+            if n_miss:
+                extra.append(f"[dim]{n_miss} available[/]")
+        if extra:
+            cell = (cell + "  " + ", ".join(extra)) if cell != "[dim]-[/]" else ", ".join(extra)
         t.add_row(name, ver, packs, captured, waiting, cell)
     title = "[bold]What it found[/]"
     if len(folders) == 1:
@@ -668,6 +690,18 @@ def update_addons_now(console, install, st, runner=addons.check_and_update, wait
     else:
         for line in addons.status_lines(install):
             console.print(escape(line))
+        # Show brief "What's new" release notes for any add-ons just updated
+        notes_shown = []
+        for gname, g in sorted((res.get("games") or {}).items()):
+            for aname, info in sorted((g.get("notes") or {}).items()):
+                if info and info.get("text"):
+                    notes_shown.append((aname, info.get("version", ""), info["text"]))
+        if notes_shown:
+            console.print(f"\n[{board.GOLD}]What's new:[/]")
+            for aname, ver, text in notes_shown[:5]:
+                console.print(f"  [bold]{escape(addons.friendly_name(aname))} v{escape(str(ver))}[/]")
+                for ln in text.splitlines():
+                    console.print(f"    [dim]{escape(ln)}[/]")
         if res["updated_base"] and st["send_wow_text"]:
             key = identity.read_key(install)
             if key:                                  # the update put back the empty receipt: write it again now
@@ -678,6 +712,409 @@ def update_addons_now(console, install, st, runner=addons.check_and_update, wait
     except EOFError:
         pass
     return res
+
+
+def _parse_addon_selection(text, items, base_name=None):
+    """Parse user input like '1,3', '1-3', 'all', or 'base' into a list of add-on names from `items`."""
+    s = (text or "").strip().lower()
+    if not s:
+        return []
+    if s == "all":
+        return list(items)
+    if s == "base" and base_name and base_name in items:
+        return [base_name]
+    chosen, seen = [], set()
+    for part in re.split(r"[\s,]+", s):
+        if not part:
+            continue
+        m = re.match(r"^(\d+)-(\d+)$", part)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo > hi:
+                lo, hi = hi, lo
+            idxs = range(lo, hi + 1)
+        elif part.isdigit():
+            idxs = (int(part),)
+        else:
+            continue
+        for i in idxs:
+            if 1 <= i <= len(items):
+                name = items[i - 1]
+                if name not in seen:
+                    seen.add(name)
+                    chosen.append(name)
+    return chosen
+
+
+def _confirm_and_install(console, install, game, chosen, previewer=addons.preview_install,
+                         installer=addons.install_addons, ask=input):
+    """Fetch sizes & disk space, show a preview, ask confirmation, then install. -> status note string."""
+    console.print("Checking download sizes and free disk space...")
+    pv = previewer(install, game, chosen)
+    if pv["problems"]:
+        for p in pv["problems"]:
+            console.print(f"  [{board.AMBER}]! {escape(p)}[/]")
+    items = pv["items"]
+    if not items:
+        return "Nothing available to install."
+    console.print(f"\n  [{board.GOLD}]Ready to install ({len(items)} add-on{'s' if len(items) != 1 else ''}):[/]")
+    for it in items:
+        console.print(f"    • {escape(addons.friendly_name(it['name']))}  "
+                      f"[green]v{escape(str(it['version']))}[/]  [dim]({addons.format_bytes(it['size'])})[/]")
+        if it.get("notes"):
+            first_line = it["notes"].splitlines()[0]
+            console.print(f"      [dim]What's new: {escape(first_line)}[/]")
+    free_txt = addons.format_bytes(pv["free_bytes"]) if pv["free_bytes"] is not None else "unknown"
+    console.print(f"\n  Total download: [bold]{addons.format_bytes(pv['total_bytes'])}[/]   "
+                  f"Space needed (with staging): [bold]{addons.format_bytes(pv['needed_bytes'])}[/]   "
+                  f"Free on drive: [{'green' if pv['enough_space'] else 'red'}]{free_txt}[/]")
+    if not pv["enough_space"]:
+        console.print(f"  [red]Warning: free disk space looks too low for this install.[/]")
+    console.show_cursor(True)
+    prompt = "Proceed with install? [Y/n]: " if pv["enough_space"] else "Free space is low. Proceed anyway? [y/N]: "
+    try:
+        ans = (ask(prompt) or "").strip().lower()
+    except EOFError:
+        ans = "n"
+    ok = (ans in ("", "y", "yes")) if pv["enough_space"] else (ans in ("y", "yes"))
+    if not ok:
+        return "Install cancelled."
+    console.print(f"Installing {len(items)} add-on{'s' if len(items) != 1 else ''} (WoW must be closed)...")
+    rel_map = {it["name"]: it["release"] for it in items}
+    try:
+        res = installer(install, game, [it["name"] for it in items], releases=rel_map,
+                        log=lambda text: console.print(escape(str(text))))
+    except TypeError:
+        # Backwards compatibility for test fakes that do not accept `releases=`
+        res = installer(install, game, [it["name"] for it in items],
+                        log=lambda text: console.print(escape(str(text))))
+    parts = []
+    if res["installed"]:
+        parts.append("Installed: " + ", ".join(res["installed"]))
+    if res["waiting"]:
+        parts.append("Waiting for WoW to close: " + ", ".join(res["waiting"]))
+    if res["problems"]:
+        parts.append("Problems: " + "; ".join(res["problems"]))
+    return " | ".join(parts) if parts else "Nothing installed."
+
+
+def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=addons.catalog_or_fallback,
+                       installer=addons.install_addons, updater=addons.check_and_update,
+                       previewer=addons.preview_install, repairer=addons.repair_addons,
+                       retirer=addons.replace_retired, uninstaller=addons.uninstall_addons,
+                       keys_factory=KeyReader, ask=input, clear=fresh_screen):
+    """Menu [5] / Settings [O] / --addons: inspect installed, new, missing, retired, health and ignored SpeakStone
+    add-ons, and install, preset-install, repair, uninstall, update, or ignore them."""
+    games_fn = find_games or (lambda: wowtext.find_games(wowtext.candidate_roots(st["wow_folder"] or None)))
+    supported_games = [g for g in games_fn() if g.name in addons.SUPPORTED_GAMES]
+    if not supported_games:
+        clear(console)
+        console.print(f"\n[{board.GOLD}]SPEAKSTONE ADD-ONS[/]")
+        console.print(f"\n  [{board.AMBER}]No supported WoW game folder found (Retail or WoW Forever).[/]")
+        console.print(f"  Set your WoW folder in Settings [{board.GOLD}][F][/], then open this screen again.")
+        console.show_cursor(True)
+        try:
+            ask("\nPress Enter to go back. ")
+        except EOFError:
+            pass
+        return
+    supported_games.sort(key=lambda g: (g.name != "_retail_", g.name))
+    idx = 0
+    catalog, from_github = catalog_fetcher()
+    # Record catalog state on visit so missing/new tracking stays up to date
+    prev_state = addons.load_state(install)
+    det = addons.detect_catalog_changes(supported_games, catalog, prev_state=prev_state,
+                                        ignored=_setting(st, "ignored_addons", {}))
+    merged = dict(prev_state)
+    merged["seen_catalog"] = det["seen_catalog"]
+    merged["catalog_live"] = from_github
+    merged_games = dict(merged.get("games") or {})
+    for gname, info in det["games"].items():
+        gentry = dict(merged_games.get(gname) or {"folder": "", "updated": [], "waiting": [], "skipped": [],
+                                                  "problems": [], "checked": 0})
+        gentry.update(info)
+        merged_games[gname] = gentry
+    merged["games"] = merged_games
+    try:
+        addons.save_state(install, merged)
+    except OSError:
+        pass
+
+    note = ""
+    while True:
+        game = supported_games[idx]
+        gname = game.name
+        nice_game = wowtext.GAME_NAMES.get(gname, gname)
+        base_name = addons.BASE_FOR_GAME[gname]
+        inst_rows = addons.installed_addons(game)
+        inst_names = {n for n, *_ in inst_rows}
+        removable_rows = [(n, f, v) for n, f, v, reason in inst_rows if not reason]
+        ign = addons.ignored_for(st, gname)
+        avail_all = list(catalog.get(gname) or addons.KNOWN_ADDONS.get(gname, ()))
+        cur_game_state = (addons.load_state(install).get("games") or {}).get(gname) or {}
+        saved_new = set(cur_game_state.get("new_addons") or [])
+        saved_notes = cur_game_state.get("notes") or {}
+        new_list = [n for n in avail_all if n in saved_new and n not in inst_names and n not in ign]
+        missing_list = [n for n in avail_all if n not in inst_names and n not in ign and n not in new_list]
+        ignored_list = [n for n in avail_all if n in ign and n not in inst_names]
+        pickable = new_list + missing_list
+        health_issues = addons.check_health(game)
+        retired_pairs = addons.detect_retired(game)
+        presets = addons.PRESETS.get(gname, ())
+
+        clear(console)
+        src_note = "" if from_github else "  [dim](offline list — press [R] to refresh from GitHub)[/]"
+        console.print(f"\n[{board.GOLD}]SPEAKSTONE ADD-ONS — {escape(nice_game)}[/]{src_note}")
+        console.print(f"  [dim]{escape(str(game / 'Interface' / 'AddOns'))}[/]\n")
+
+        if base_name not in inst_names and base_name not in ign:
+            console.print(f"  [{board.AMBER}]! {escape(addons.friendly_name(base_name))} is not installed in {escape(nice_game)}.[/]")
+            console.print(f"    [dim]Install it with [I] -> base, or pick a preset with [P].[/]\n")
+
+        if health_issues:
+            console.print(f"  [red]Health issues ({len(health_issues)}) — press [H] to repair:[/]")
+            for iss in health_issues:
+                console.print(f"    ! {escape(iss['message'])}")
+            console.print("")
+
+        if retired_pairs:
+            console.print(f"  [{board.AMBER}]Retired pack(s) found — press [C] to replace:[/]")
+            for old_n, reps in retired_pairs:
+                rep_lbl = ", ".join(addons.friendly_name(r) for r in reps)
+                console.print(f"    ! {escape(old_n)} is superseded by {escape(rep_lbl)}")
+            console.print("")
+
+        console.print(f"  [bold]Installed ({len(inst_rows)})[/]")
+        if not inst_rows:
+            console.print("    [dim]none[/]")
+        else:
+            for name, _folder, ver, reason in inst_rows:
+                tag = f"[dim]({escape(reason)})[/]" if reason else f"[green]v{escape(str(ver or '?'))}[/]"
+                console.print(f"    • {escape(addons.friendly_name(name))}  {tag}  [dim]{escape(name)}[/]")
+
+        num = 1
+        if new_list:
+            console.print(f"\n  [{board.GREEN}]New add-ons available ({len(new_list)})[/]")
+            for name in new_list:
+                req = f"  [{board.AMBER}][BASE][/]" if name == base_name else ""
+                console.print(f"    [{board.GOLD}][{num:2d}][/] [{board.GREEN}]NEW[/] {escape(addons.friendly_name(name))}{req}  [dim]{escape(name)}[/]")
+                num += 1
+
+        if missing_list:
+            console.print(f"\n  [{board.GOLD}]Available to install ({len(missing_list)})[/]")
+            for name in missing_list:
+                req = f"  [{board.AMBER}][REQUIRED BASE][/]" if name == base_name else ""
+                console.print(f"    [{board.GOLD}][{num:2d}][/] {escape(addons.friendly_name(name))}{req}  [dim]{escape(name)}[/]")
+                num += 1
+        elif not new_list:
+            console.print(f"\n  [{board.GREEN}]All available SpeakStone add-ons for {escape(nice_game)} are installed (or ignored).[/]")
+
+        if ignored_list:
+            console.print(f"\n  [dim]Ignored ({len(ignored_list)}): " +
+                          ", ".join(escape(addons.friendly_name(n)) for n in ignored_list) + "[/]")
+
+        det_m = _setting(st, "detect_missing_addons", True)
+        det_n = _setting(st, "detect_new_addons", True)
+        auto_n = _setting(st, "auto_install_new_addons", False)
+        console.print("")
+        row1 = []
+        if pickable:
+            row1.append(f"[{board.GOLD}][I][/] Install add-on(s)")
+            if presets:
+                row1.append(f"[{board.GOLD}][P][/] Recommended presets")
+            row1.append(f"[{board.GOLD}][X][/] Ignore add-on(s)")
+        if ignored_list:
+            row1.append(f"[{board.GOLD}][E][/] Unignore")
+        if row1:
+            console.print("  " + "   ".join(row1))
+        row2 = []
+        if health_issues:
+            row2.append(f"[{board.GOLD}][H][/] Repair health issues")
+        if retired_pairs:
+            row2.append(f"[{board.GOLD}][C][/] Replace retired pack(s)")
+        if removable_rows:
+            row2.append(f"[{board.GOLD}][D][/] Uninstall add-on(s)")
+        if saved_notes:
+            row2.append(f"[{board.GOLD}][W][/] What's new")
+        if row2:
+            console.print("  " + "   ".join(row2))
+        console.print(f"  [{board.GOLD}][U][/] Update installed add-ons now   [{board.GOLD}][R][/] Refresh list from GitHub")
+        console.print(f"  [{board.GOLD}][M][/] Detect missing: [bold]{'on' if det_m else 'off'}[/]   "
+                      f"[{board.GOLD}][N][/] Alert on new: [bold]{'on' if det_n else 'off'}[/]   "
+                      f"[{board.GOLD}][A][/] Auto-install new: [bold]{'on' if auto_n else 'off'}[/]")
+        if len(supported_games) > 1:
+            other = wowtext.GAME_NAMES.get(supported_games[(idx + 1) % len(supported_games)].name, "next game")
+            console.print(f"  [{board.GOLD}][G][/] Switch to {escape(other)}")
+        console.print(f"  [{board.GOLD}][B][/] Back")
+        if note:
+            console.print(f"\n  [{board.AMBER}]{escape(note)}[/]")
+            note = ""
+
+        with keys_factory() as keys:
+            k = keys.wait()
+
+        if k in ("b", "q", "\x1b"):
+            return
+        elif k == "g" and len(supported_games) > 1:
+            idx = (idx + 1) % len(supported_games)
+        elif k == "m":
+            st["detect_missing_addons"] = not det_m
+        elif k == "n":
+            st["detect_new_addons"] = not det_n
+        elif k == "a":
+            st["auto_install_new_addons"] = not auto_n
+        elif k == "r":
+            console.print("Refreshing add-on list from GitHub...")
+            catalog, from_github = catalog_fetcher()
+            prev_s = addons.load_state(install)
+            det = addons.detect_catalog_changes(supported_games, catalog, prev_state=prev_s,
+                                                ignored=_setting(st, "ignored_addons", {}))
+            prev_s["seen_catalog"] = det["seen_catalog"]
+            prev_s["catalog_live"] = from_github
+            pg = dict(prev_s.get("games") or {})
+            for gn, info in det["games"].items():
+                ge = dict(pg.get(gn) or {"folder": "", "updated": [], "waiting": [], "skipped": [],
+                                         "problems": [], "checked": 0})
+                ge.update(info)
+                pg[gn] = ge
+            prev_s["games"] = pg
+            try:
+                addons.save_state(install, prev_s)
+            except OSError:
+                pass
+            note = "Refreshed from GitHub." if from_github else "Could not reach GitHub; showing built-in list."
+        elif k == "u":
+            update_addons_now(console, install, st, runner=updater, wait=ask)
+        elif k == "i" and pickable:
+            console.show_cursor(True)
+            try:
+                raw = ask("Numbers to install (e.g. 1,3 or 1-4 or 'base' or 'all', blank to cancel): ")
+            except EOFError:
+                raw = ""
+            chosen = _parse_addon_selection(raw, pickable, base_name=base_name)
+            if not chosen:
+                note = "Nothing selected."
+                continue
+            note = _confirm_and_install(console, install, game, chosen, previewer=previewer,
+                                        installer=installer, ask=ask)
+        elif k == "p" and presets and pickable:
+            console.print(f"\n  [{board.GOLD}]Recommended presets for {escape(nice_game)}:[/]")
+            for pi, (pkey, ptitle, pdesc, _members) in enumerate(presets, 1):
+                want = [n for n in addons.preset_addons(gname, pkey, catalog) if n not in inst_names]
+                console.print(f"    [{board.GOLD}][{pi}][/] [bold]{escape(ptitle)}[/] "
+                              f"[dim]({len(want)} to install) — {escape(pdesc)}[/]")
+            console.show_cursor(True)
+            try:
+                raw = (ask("Pick a preset number (blank to cancel): ") or "").strip()
+            except EOFError:
+                raw = ""
+            if not raw.isdigit() or not 1 <= int(raw) <= len(presets):
+                note = "Cancelled."
+                continue
+            pkey = presets[int(raw) - 1][0]
+            want = [n for n in addons.preset_addons(gname, pkey, catalog) if n not in inst_names]
+            if not want:
+                note = "Everything in that preset is already installed."
+                continue
+            note = _confirm_and_install(console, install, game, want, previewer=previewer,
+                                        installer=installer, ask=ask)
+        elif k == "h" and health_issues:
+            console.print(f"Repairing {len(health_issues)} health issue{'s' if len(health_issues) != 1 else ''} (WoW must be closed)...")
+            res = repairer(install, game, health_issues, log=lambda text: console.print(escape(str(text))))
+            parts = []
+            if res["repaired"]:
+                parts.append("Repaired: " + ", ".join(res["repaired"]))
+            if res["waiting"]:
+                parts.append("Waiting for WoW to close: " + ", ".join(res["waiting"]))
+            if res["problems"]:
+                parts.append("Problems: " + "; ".join(res["problems"]))
+            note = " | ".join(parts) if parts else "Nothing repaired."
+        elif k == "c" and retired_pairs:
+            console.print("Installing replacement packs and removing retired pack(s) (WoW must be closed)...")
+            res = retirer(install, game, retired_pairs, log=lambda text: console.print(escape(str(text))))
+            parts = []
+            if res["installed"]:
+                parts.append("Installed: " + ", ".join(res["installed"]))
+            if res["removed"]:
+                parts.append(f"Removed: {', '.join(res['removed'])} ({addons.format_bytes(res['freed_bytes'])} freed)")
+            if res["waiting"]:
+                parts.append("Waiting for WoW to close: " + ", ".join(res["waiting"]))
+            if res["problems"]:
+                parts.append("Problems: " + "; ".join(res["problems"]))
+            note = " | ".join(parts) if parts else "Nothing changed."
+        elif k == "d" and removable_rows:
+            console.print(f"\n  [{board.GOLD}]Installed add-ons you can uninstall:[/]")
+            rm_names = []
+            for ri, (aname, afolder, aver) in enumerate(removable_rows, 1):
+                rm_names.append(aname)
+                sz = addons.format_bytes(addons.folder_size(afolder))
+                console.print(f"    [{board.GOLD}][{ri:2d}][/] {escape(addons.friendly_name(aname))}  "
+                              f"[dim]v{escape(str(aver or '?'))}  ({sz})[/]")
+            console.show_cursor(True)
+            try:
+                raw = ask("Numbers to uninstall (e.g. 2,3 or blank to cancel): ")
+            except EOFError:
+                raw = ""
+            chosen = _parse_addon_selection(raw, rm_names, base_name=base_name)
+            if not chosen:
+                note = "Nothing selected."
+                continue
+            try:
+                conf = (ask(f"Delete {len(chosen)} add-on folder(s) and add them to Ignored? [y/N]: ") or "").strip().lower()
+            except EOFError:
+                conf = "n"
+            if conf not in ("y", "yes"):
+                note = "Uninstall cancelled."
+                continue
+            res = uninstaller(install, game, chosen, st=st, log=lambda text: console.print(escape(str(text))))
+            parts = []
+            if res["removed"]:
+                parts.append(f"Removed {len(res['removed'])} ({addons.format_bytes(res['freed_bytes'])} freed, added to Ignored)")
+            if res["problems"]:
+                parts.append("Problems: " + "; ".join(res["problems"]))
+            note = " | ".join(parts) if parts else "Nothing removed."
+        elif k == "w" and saved_notes:
+            clear(console)
+            console.print(f"\n[{board.GOLD}]WHAT'S NEW — {escape(nice_game)}[/]\n")
+            for aname, info in sorted(saved_notes.items()):
+                if not isinstance(info, dict) or not info.get("text"):
+                    continue
+                console.print(f"  [bold]{escape(addons.friendly_name(aname))}[/] [green]v{escape(str(info.get('version', '')))}[/]")
+                for ln in info["text"].splitlines():
+                    console.print(f"    {escape(ln)}")
+                console.print("")
+            console.show_cursor(True)
+            try:
+                ask("Press Enter to go back. ")
+            except EOFError:
+                pass
+        elif k == "x" and pickable:
+            console.show_cursor(True)
+            try:
+                raw = ask("Numbers to ignore (e.g. 1,3 or 'all', blank to cancel): ")
+            except EOFError:
+                raw = ""
+            chosen = _parse_addon_selection(raw, pickable, base_name=base_name)
+            if not chosen:
+                note = "Nothing selected."
+                continue
+            addons.ignore_addons(st, gname, chosen)
+            note = f"Ignored {len(chosen)} add-on{'s' if len(chosen) != 1 else ''} for {nice_game}."
+        elif k == "e" and ignored_list:
+            console.print("")
+            for i, name in enumerate(ignored_list, 1):
+                console.print(f"    [{board.GOLD}][{i:2d}][/] {escape(addons.friendly_name(name))}  [dim]{escape(name)}[/]")
+            console.show_cursor(True)
+            try:
+                raw = ask("Numbers to unignore (e.g. 1 or 'all', blank to cancel): ")
+            except EOFError:
+                raw = ""
+            chosen = _parse_addon_selection(raw, ignored_list, base_name=base_name)
+            if not chosen:
+                note = "Nothing selected."
+                continue
+            addons.unignore_addons(st, gname, chosen)
+            note = f"Unignored {len(chosen)} add-on{'s' if len(chosen) != 1 else ''} for {nice_game}."
 
 
 def show_upload_log(console, install, wait=input, n=25):
@@ -722,6 +1159,13 @@ def settings_menu(console, install, st, flow=None, working=lambda: False):
                       f"[bold]{'on' if st['send_wow_text'] else 'off'}[/]")
         console.print(f"  [{board.GOLD}][A][/] Keep my SpeakStone add-ons up to date: "
                       f"[bold]{'on' if st['update_addons'] else 'off'}[/]")
+        console.print(f"  [{board.GOLD}][M][/] Detect missing SpeakStone add-ons: "
+                      f"[bold]{'on' if _setting(st, 'detect_missing_addons', True) else 'off'}[/]")
+        console.print(f"  [{board.GOLD}][N][/] Alert when new SpeakStone add-ons are available: "
+                      f"[bold]{'on' if _setting(st, 'detect_new_addons', True) else 'off'}[/]")
+        console.print(f"  [{board.GOLD}][K][/] Auto-install newly published SpeakStone add-ons: "
+                      f"[bold]{'on' if _setting(st, 'auto_install_new_addons', False) else 'off'}[/]")
+        console.print(f"  [{board.GOLD}][O][/] Manage SpeakStone add-ons (install, update, or ignore)")
         console.print(f"  [{board.GOLD}][U][/] Update my SpeakStone add-ons now (close WoW first)")
         console.print(f"  [{board.GOLD}][F][/] WoW folder, if it is not found by itself: "
                       f"[bold]{escape(st['wow_folder']) or 'look for it'}[/]")
@@ -744,6 +1188,17 @@ def settings_menu(console, install, st, flow=None, working=lambda: False):
             st["send_wow_text"] = not st["send_wow_text"]
         elif k == "a":
             st["update_addons"] = not st["update_addons"]
+            wow_lines = None
+        elif k == "m":
+            st["detect_missing_addons"] = not _setting(st, "detect_missing_addons", True)
+            wow_lines = None
+        elif k == "n":
+            st["detect_new_addons"] = not _setting(st, "detect_new_addons", True)
+            wow_lines = None
+        elif k == "k":
+            st["auto_install_new_addons"] = not _setting(st, "auto_install_new_addons", False)
+        elif k == "o":
+            manage_addons_menu(console, install, st)
             wow_lines = None
         elif k == "u":
             update_addons_now(console, install, st)
@@ -1511,15 +1966,25 @@ def make_tray_actions(install, control, st, flow, open_board=tray_mod.open_board
     return {**acts, "resume": resume,
             "block_fullscreen": toggle("block_fullscreen"), "block_on_battery": toggle("block_on_battery"),
             "auto_update": toggle("auto_update"), "board": lambda: open_board(interactive_command()),
+            "addons": lambda: open_board(interactive_command() + ["--addons"]),
             "check": control.request_check, "update_now": control.request_check, "logs": logs,
             "quit": control.request_quit}
 
 
 def tray_state_reader(control, st, install=""):
-    return lambda: {"status": control.status, "paused": control.paused, "paused_until": control.paused_until,
-                    "label": identity.label_of(install),
-                    "settings": {k: _setting(st, k) for k, _ in tray_mod.TOGGLES},
-                    "update_version": control.update_version}
+    def read():
+        alert = ""
+        if install:
+            try:
+                alert = addons.addon_alerts(install, st)["summary"]
+            except Exception:
+                alert = ""
+        return {"status": control.status, "paused": control.paused, "paused_until": control.paused_until,
+                "label": identity.label_of(install),
+                "settings": {k: _setting(st, k) for k, _ in tray_mod.TOGGLES},
+                "update_version": control.update_version,
+                "addon_alert": alert}
+    return read
 
 
 def restore_pause(control, st, now=None):
@@ -1713,11 +2178,17 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
     if setup.worker_files_ok(install) or setup.is_set_up(install):
         setup.sync_worker_files(install, paths.resource_dir())
     log = lambda text: log_background_error(install, text)
+    tray_box = [None]
     # Settings [W]: send the add-on's captured text from WoW now and then (does nothing while the setting is off).
-    # Settings [A]: before each look, update the installed SpeakStone add-ons when one is due (updates run first, so
-    # the send rewrites WorkerReceipt.lua after an update put back the empty shipped copy).
-    wowtext.start_auto(install, st, paths.api_base, lambda: identity.read_key(install), log=log,
-                       before=lambda: addons.maybe_update(install, st, log=log))
+    # Settings [A]/[M]/[N]: before each look, update installed SpeakStone add-ons and check for missing/new add-ons
+    # when due (updates run first, so the send rewrites WorkerReceipt.lua after an update put back the empty shipped copy).
+    wowtext.start_auto(
+        install, st, paths.api_base, lambda: identity.read_key(install), log=log,
+        before=lambda: addons.maybe_update(
+            install, st, log=log,
+            on_alert=lambda msg: tray_box[0].notify(msg, "SpeakStone Add-ons") if tray_box[0] else None,
+        ),
+    )
     flow = flow or update.UpdateFlow(log=log, app_exe=paths.app_exe())
     flow.args = ["--background"]               # after an update the new process carries on as the service
     update.cleanup_old(flow.exe)
@@ -1740,6 +2211,7 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
     follow = {"looked": time.time()}
     tray = tray_start(__version__, tray_state_reader(control, st, install), make_tray_actions(install, control, st, flow),
                       paths.assets_dir() / "icon.png", log)
+    tray_box[0] = tray
     last_making, making_now, next_label, lines_now, reason_now = 0.0, False, 0.0, 0, None
     try:
         while not control.quit:
@@ -1854,6 +2326,7 @@ def main(argv=None):
     ap.add_argument("--background", action="store_true", help="run when the PC is idle (used by the service)")
     ap.add_argument("--start", action="store_true", help="skip the menu and start now")
     ap.add_argument("--menu", action="store_true", help="open the menu without starting")
+    ap.add_argument("--addons", action="store_true", help="open the SpeakStone add-ons manager")
     ap.add_argument("--version", action="store_true")
     a = ap.parse_args(argv)
     if a.version:
@@ -1881,16 +2354,19 @@ def main(argv=None):
         fresh_screen(console)
         console.print("Looking at this PC's graphics card...")
         picked = firstrun.run(console, st, KeyReader, clear=fresh_screen)
+        if picked.get("update_addons"):
+            firstrun.offer_initial_install(console, install, st, KeyReader,
+                                           open_manager=manage_addons_menu, clear=fresh_screen)
     else:
         picked = None
     auto_tried = False
     keep = {"runner": None}                            # the worker a window keeps while the menu is showing
     # a plain start on a finished setup with a key goes straight to making lines; --menu or the setting turns it off
-    auto = auto_start_wanted(a.menu, a.start, st, install)
+    auto = auto_start_wanted(a.menu or a.addons, a.start, st, install)
     first = a.start or auto                            # the first start respects a pause set from the tray
     try:
-        choice = "1" if (a.start or auto) else None
-        if picked is not None and not a.menu:         # straight on with what was chosen in the first-start menu
+        choice = "5" if a.addons else ("1" if (a.start or auto) else None)
+        if picked is not None and not a.menu and not a.addons:  # straight on with what was chosen in the first-start menu
             choice = firstrun.next_choice(picked, service.is_installed())
         while True:
             if choice is None:
@@ -1905,7 +2381,11 @@ def main(argv=None):
                     console.print(flow.apply())        # does not return when it worked
                     time.sleep(2)
                 fresh_screen(console)
-                console.print(board.menu_panel(service.is_installed(), flow.version, worker_label(install)))
+                try:
+                    addon_alert = addons.addon_alerts(install, st)["summary"]
+                except Exception:
+                    addon_alert = ""
+                console.print(board.menu_panel(service.is_installed(), flow.version, worker_label(install), addon_alert))
                 with KeyReader() as keys:
                     choice = keys.wait()
             if choice == "u" and flow.release:
@@ -1939,6 +2419,10 @@ def main(argv=None):
                 if settings_menu(console, install, st, flow,
                                  lambda: keep["runner"] is not None and keep["runner"].running) == "exit":
                     return 0
+            elif choice == "4":
+                send_wow_text_now(console, install, st)
+            elif choice == "5":
+                manage_addons_menu(console, install, st)
             elif choice in ("q", "\x1b"):
                 return 0
             choice = None

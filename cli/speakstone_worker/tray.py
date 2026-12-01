@@ -28,7 +28,7 @@ PAUSE_CHOICES = (("pause_15", "15 minutes", 15), ("pause_60", "1 hour", 60), ("p
                  ("pause_240", "4 hours", 240), ("pause_0", "Until I resume", 0))
 
 
-def build_menu(version, status, paused, settings, update_version=None, label=""):
+def build_menu(version, status, paused, settings, update_version=None, label="", addon_alert=""):
     """-> list of Item. `settings` maps the toggle keys above to True/False."""
     items = [Item("title", f"{APP_NAME} {version}" + (f" - {label}" if label else ""), False, None, False),
              Item("status", status, False, None, False),
@@ -38,6 +38,8 @@ def build_menu(version, status, paused, settings, update_version=None, label="")
     items += [Item(k, label, True, bool(settings.get(k)), False) for k, label in TOGGLES]
     items.append(SEPARATOR)
     items.append(Item("board", "Open the board", True, None, True))
+    addon_label = f"Add-ons: {addon_alert}" if addon_alert else "Manage SpeakStone add-ons"
+    items.append(Item("addons", addon_label, True, None, False))
     if update_version:
         items.append(Item("update_now", f"Update to {update_version} now", True, None, False))
     items += [Item("check", "Check for updates now", True, None, False),
@@ -79,11 +81,20 @@ class Tray:
 
     def _state(self):
         s = self.get_state()
-        return s["status"], s["paused"], dict(s["settings"]), s.get("update_version"), s.get("label", "")
+        return (s["status"], s["paused"], dict(s["settings"]), s.get("update_version"),
+                s.get("label", ""), s.get("addon_alert", ""))
 
     def model(self):
-        status, paused, settings, upd, label = self._state()
-        return build_menu(self.version, status, paused, settings, upd, label)
+        status, paused, settings, upd, label, addon_alert = self._state()
+        return build_menu(self.version, status, paused, settings, upd, label, addon_alert)
+
+    def notify(self, message, title=None):
+        """Show a one-shot desktop notification when pystray supports it. Never raises."""
+        try:
+            if getattr(self.icon, "HAS_NOTIFICATION", False) and hasattr(self.icon, "notify"):
+                self.icon.notify(str(message), str(title or APP_NAME))
+        except Exception as e:
+            self.log(f"tray notify failed: {type(e).__name__}: {e}")
 
     def _run(self, key):
         def call(icon=None, item=None):
