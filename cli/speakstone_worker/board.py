@@ -46,7 +46,7 @@ def banner():
 def menu_screen(service_installed=False, update_version=None, label="", addon_alert=""):
     t = Text()
     t.append_text(banner())
-    t.append("\n  " + TAGLINE + "\n", style=PARCH)
+    t.append("  " + TAGLINE + "\n", style=PARCH)
     t.append(f"  {APP_NAME} {__version__}" + (f" - {label}" if label else "") + "\n\n", style=DIM)
     items = [("1", "Start now", "", DIM),
              ("2", "Uninstall the service" if service_installed else "Install as a service",
