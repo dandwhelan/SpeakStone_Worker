@@ -2027,11 +2027,37 @@ class ExitNote:
             pass
 
 
+_SUMMARY_MEMO = {}
+SUMMARY_MEMO_SECONDS = 2.0
+
+
+def _log_summaries(install, workers=1, now=None):
+    """One summary per worker log folder. The background loop asks for the running state, the job's lines and the idle
+    reason one after another; each used to read and summarize every log again, so the answer is kept until a log
+    changes (or, with no `now` given, for SUMMARY_MEMO_SECONDS)."""
+    dirs = [Path(install) / "work" / "logs"] + ([Path(install) / "work_2" / "logs"] if workers == 2 else [])
+    stamp = []
+    for d in dirs:
+        try:
+            for f in sorted(d.glob("worker_*.log"))[-3:]:
+                st = f.stat()
+                stamp.append((str(f), st.st_size, st.st_mtime_ns))
+        except OSError:
+            pass
+    t = time.time() if now is None else now
+    key = (str(install), workers, tuple(stamp), now)
+    hit = _SUMMARY_MEMO.get("last")
+    if hit and hit[0] == key and (now is not None or 0 <= t - hit[1] < SUMMARY_MEMO_SECONDS):
+        return hit[2]
+    sums = [stats.summarize(stats.read_events(d), t) for d in dirs]
+    _SUMMARY_MEMO["last"] = (key, t, sums)
+    return sums
+
+
 def job_lines_now(install, workers=1, now=None):
     """Lines in the job the log shows in hand (0 when none): the tray's line for a worker started in the app window."""
     try:
-        dirs = [Path(install) / "work" / "logs"] + ([Path(install) / "work_2" / "logs"] if workers == 2 else [])
-        s = stats.merge_summaries([stats.summarize(stats.read_events(d), now or time.time()) for d in dirs])
+        s = stats.merge_summaries(_log_summaries(install, workers, now))
         return int(s.get("job_lines", 0)) if s.get("making") else 0
     except Exception:
         return 0
@@ -2040,8 +2066,7 @@ def job_lines_now(install, workers=1, now=None):
 def job_running_now(install, workers=1, now=None):
     """True when the log shows a claimed job that has not finished (drives the tray's 'Working' line)."""
     try:
-        dirs = [Path(install) / "work" / "logs"] + ([Path(install) / "work_2" / "logs"] if workers == 2 else [])
-        return any(stats.summarize(stats.read_events(d), now or time.time())["making"] for d in dirs)
+        return any(s["making"] for s in _log_summaries(install, workers, now))
     except Exception:
         return False
 
@@ -2049,9 +2074,7 @@ def job_running_now(install, workers=1, now=None):
 def idle_reason_now(install, workers=1, now=None):
     """Why the log shows the worker idle (yield, vram, update_required, none), or None when it is not idle."""
     try:
-        dirs = [Path(install) / "work" / "logs"] + ([Path(install) / "work_2" / "logs"] if workers == 2 else [])
-        s = stats.merge_summaries([stats.summarize(stats.read_events(d), now or time.time()) for d in dirs])
-        return s.get("idle_reason")
+        return stats.merge_summaries(_log_summaries(install, workers, now)).get("idle_reason")
     except Exception:
         return None
 

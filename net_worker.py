@@ -20,6 +20,7 @@ import argparse
 import email.utils
 import getpass
 import hashlib
+import http.client
 import ipaddress
 import json
 import math
@@ -45,7 +46,7 @@ from pathlib import Path
 
 # ----------------------------------------------------------------------------------------------- constants
 PROTOCOL = 1
-WORKER_VERSION = "1.2.31"
+WORKER_VERSION = "1.2.32"
 RECIPE = "idx2-v1"
 ENGINE = "indextts2"
 DEFAULT_API_BASE = "https://speakstone.beanw.co.uk"
@@ -977,6 +978,27 @@ def set_transfer_policy(api_base):
     _transfer_api["loopback"] = _is_loopback(host)
 
 
+def _resolve_ips(host):
+    """Every address `host` resolves to here, or [] when it does not resolve (the connection then fails by itself, or
+    goes through a proxy that does its own lookup)."""
+    try:
+        return [ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
+    except (OSError, UnicodeError, ValueError):
+        return []
+
+
+def _resolves_local(host, resolve=None):
+    """True when a host NAME points at this machine or its network (e.g. 127.0.0.1.nip.io): the literal check alone
+    let such a name through. An IP literal is judged by _host_is_local."""
+    h = (host or "").strip("[]").rstrip(".")
+    try:
+        ipaddress.ip_address(h.split("%")[0])
+        return False
+    except ValueError:
+        pass
+    return any(_host_is_local(ip) for ip in (resolve or _resolve_ips)(h))
+
+
 def check_url(url):
     """Only https:// URLs (loopback http:// when the site address itself is loopback, for tests) may be opened. Any
     other scheme (file:, ftp:, data:, ...) is refused, and so is a link to this machine or its network unless the
@@ -990,6 +1012,8 @@ def check_url(url):
         local_ok = True
     else:
         local_ok = not _host_is_local(host)
+        if local_ok and parts.scheme == "https" and host and _resolves_local(host):
+            local_ok = False
     if parts.scheme == "https" and host and local_ok:
         return url
     if parts.scheme == "http" and host in LOOPBACK and _transfer_api["loopback"]:
@@ -1016,34 +1040,166 @@ def _read_capped(r, limit):
     return body
 
 
+class ConnPool:
+    """Keep-alive connections for http_request, shared by every thread. urllib opens (and TLS-handshakes) a new
+    connection for every call; a job makes a burst of them close together (upload-urls, one PUT per line, complete,
+    heartbeats), so an idle connection to the same host is used again instead. A connection idle longer than
+    IDLE_SECONDS is closed rather than reused, and one that turns out to have been closed by the server is replaced
+    once. Redirects are never followed (http.client does not follow them). Proxies from the environment are honoured
+    with a CONNECT tunnel, as urllib did; loopback addresses never go through a proxy."""
+
+    IDLE_SECONDS = 30.0
+    MAX_IDLE_PER_HOST = 10
+
+    def __init__(self, clock=time.monotonic):
+        self._idle = {}                      # key -> [(conn, last used)]
+        self._lock = threading.Lock()
+        self.clock = clock
+        self.opened = 0                      # connections made (tests and logs)
+
+    @staticmethod
+    def _proxy_for(scheme, host):
+        if host in LOOPBACK:
+            return None
+        try:
+            proxy = urllib.request.getproxies().get(scheme)
+            if not proxy or urllib.request.proxy_bypass(host):
+                return None
+        except Exception:
+            return None
+        return proxy
+
+    def _key(self, parts):
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        return (parts.scheme, parts.hostname, port, self._proxy_for(parts.scheme, parts.hostname or ""))
+
+    def _new(self, key, timeout):
+        scheme, host, port, proxy = key
+        self.opened += 1
+        if scheme == "http":
+            return http.client.HTTPConnection(host, port, timeout=timeout)
+        if not proxy:
+            return http.client.HTTPSConnection(host, port, timeout=timeout)
+        pp = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        conn = http.client.HTTPSConnection(pp.hostname, pp.port or 8080, timeout=timeout)
+        tunnel_headers = {}
+        if pp.username:
+            import base64
+            cred = f"{urllib.parse.unquote(pp.username)}:{urllib.parse.unquote(pp.password or '')}"
+            tunnel_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode("utf-8")).decode("ascii")
+        conn.set_tunnel(host, port, headers=tunnel_headers)
+        return conn
+
+    def _take(self, key):
+        now = self.clock()
+        stale = []
+        conn = None
+        with self._lock:
+            lst = self._idle.get(key) or []
+            while lst:
+                c, used = lst.pop()
+                if now - used <= self.IDLE_SECONDS:
+                    conn = c
+                    break
+                stale.append(c)
+        for c in stale:
+            c.close()
+        return conn
+
+    def _give(self, key, conn):
+        now = self.clock()
+        stale = []
+        with self._lock:
+            for k, lst in self._idle.items():
+                keep = [(c, u) for c, u in lst if now - u <= self.IDLE_SECONDS]
+                stale += [c for c, u in lst if now - u > self.IDLE_SECONDS]
+                lst[:] = keep
+            lst = self._idle.setdefault(key, [])
+            if len(lst) < self.MAX_IDLE_PER_HOST:
+                lst.append((conn, now))
+                conn = None
+        for c in stale:
+            c.close()
+        if conn is not None:
+            conn.close()
+
+    def close_all(self):
+        with self._lock:
+            conns = [c for lst in self._idle.values() for c, _ in lst]
+            self._idle.clear()
+        for c in conns:
+            c.close()
+
+    def request(self, method, url, headers, data, timeout, max_bytes):
+        """-> (status, body, response headers). Raises OSError / http.client.HTTPException / NetError."""
+        parts = urllib.parse.urlsplit(url)
+        key = self._key(parts)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        hdrs = {"User-Agent": "Python-urllib/%s.%s" % sys.version_info[:2], "Connection": "keep-alive"}
+        hdrs.update(headers or {})
+        if data is not None:
+            names = {k.lower() for k in hdrs}
+            if "content-length" not in names:
+                hdrs["Content-Length"] = str(len(data))
+            if "content-type" not in names:      # what urllib sent with a body, so a signed upload link sees the same
+                hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        for attempt in (1, 2):
+            conn = self._take(key)
+            reused = conn is not None
+            if conn is None:
+                conn = self._new(key, timeout)
+            else:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+            try:
+                conn.request(method, path, body=data, headers=hdrs)
+                r = conn.getresponse()
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionAbortedError,
+                    http.client.BadStatusLine) as e:
+                conn.close()
+                if reused and attempt == 1:      # the server closed it while it sat idle: once more on a fresh one
+                    continue
+                raise e
+            except BaseException:
+                conn.close()
+                raise
+            try:
+                body = _read_capped(r, max_bytes)      # too long: raises, and the connection is closed below
+            except BaseException:
+                conn.close()
+                raise
+            if r.will_close:
+                conn.close()
+            else:
+                self._give(key, conn)
+            return r.status, body, r.headers
+        raise NetError("connection closed")      # not reached
+
+
+_POOL = ConnPool()
+
+
 def http_request(method, url, headers=None, data=None, timeout=30, max_bytes=MAX_JSON_BYTES, resp_headers=None):
     """-> (status, body bytes). Raises NetError on connection problems, a refused URL or a body over max_bytes. Never follows redirects.
-    resp_headers, when a dict is given, receives the answer's Retry-After header (the only one callers need)."""
+    resp_headers, when a dict is given, receives the answer's Retry-After header (the only one callers need).
+    Connections are kept alive and shared (ConnPool)."""
     check_url(url)
-    req = urllib.request.Request(url, data=data, method=method, headers=dict(headers or {}))
-
-    def keep(h):
-        if resp_headers is not None and h is not None:
-            v = h.get("Retry-After")
-            if v:
-                resp_headers["retry-after"] = str(v)
     try:
-        with _opener(url).open(req, timeout=timeout) as r:
-            keep(r.headers)
-            return r.status, _read_capped(r, max_bytes)
-    except urllib.error.HTTPError as e:
-        keep(e.headers)
-        try:
-            body = _read_capped(e, max_bytes)
-        except Exception:
-            body = b""
-        return e.code, body
+        status, body, h = _POOL.request(method, url, headers, data, timeout, max_bytes)
     except NetError:
         raise
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
+    except (OSError, TimeoutError, ValueError, http.client.HTTPException) as e:
         raise NetError(describe_exc(e)) from None
-    except Exception as e:      # http.client errors
+    except Exception as e:
         raise NetError(describe_exc(e)) from None
+    if resp_headers is not None and h is not None:
+        v = h.get("Retry-After")
+        if v:
+            resp_headers["retry-after"] = str(v)
+    return status, body
 
 
 def download_verified(url, expected_bytes, expected_sha, timeout=60):

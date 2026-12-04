@@ -408,9 +408,13 @@ def _extract(archive, dest):
     else:
         with tarfile.open(archive) as t:
             for m in t.getmembers():
-                if not (root / m.name).resolve().is_relative_to(root) or m.issym() or m.islnk():
+                if (not (root / m.name).resolve().is_relative_to(root) or m.issym() or m.islnk()
+                        or not (m.isfile() or m.isdir())):
                     raise SetupError("downloaded archive has an unsafe path")
-            t.extractall(dest)
+            if hasattr(tarfile, "data_filter"):      # 3.11.4+: also strips setuid bits and refuses device files
+                t.extractall(dest, filter="data")
+            else:
+                t.extractall(dest)
 
 
 def _plat(env):
@@ -451,7 +455,21 @@ def step_uv(env):
     if env.uv.exists():
         return
     z = env.tools / ("uv.zip" if env.is_win else "uv.tar.gz")
-    env.download(UV_URLS[_plat(env)], z, lambda f, g=0, t=0: env.progress("uv", f, ""))
+    url = UV_URLS[_plat(env)]
+    env.download(url, z, lambda f, g=0, t=0: env.progress("uv", f, ""))
+    # uv publishes `<asset>.sha256` beside every asset; a download that does not match it is never run.
+    sums = env.tools / "uv.sha256"
+    try:
+        env.download(url + ".sha256", sums, lambda f, g=0, t=0: None)
+        want = _checksum_for(sums.read_text(encoding="utf-8", errors="replace"), url.rsplit("/", 1)[1])
+    except (OSError, SetupError, urllib.error.URLError) as e:
+        z.unlink(missing_ok=True)
+        raise SetupError(f"the installer tool could not be checked (its checksum was not available: {e})") from None
+    finally:
+        sums.unlink(missing_ok=True)
+    if want is None or _file_sha256(z) != want:
+        z.unlink(missing_ok=True)
+        raise SetupError("the installer tool download did not match its checksum and was removed; start setup again")
     _extract(z, env.tools / "uv_x")
     found = next((p for p in (env.tools / "uv_x").rglob("uv" + env._exe) if p.is_file()), None)
     if not found:

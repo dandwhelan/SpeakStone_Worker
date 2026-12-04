@@ -240,7 +240,7 @@ def test_logs_are_parsed_again_only_when_they_change(tmp_path, monkeypatch):
     assert stats.read_events(d) == first and len(parsed) == 3        # nothing changed: nothing parsed
     with open(d / "worker_2026-11-12.log", "a", encoding="utf-8") as f:
         f.write("2026-11-12T10:05:00Z complete job=a ok=3 held=0 words=30 audio=12 seconds=60\n")
-    assert len(stats.read_events(d)) == 4 and len(parsed) == 5      # only the changed file again
+    assert len(stats.read_events(d)) == 4 and len(parsed) == 4      # only the line added to the changed file
     assert not any("2026-11-09" in k for k in stats._PARSED)
 
 

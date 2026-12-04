@@ -122,6 +122,11 @@ def make_env(tmp_path, calls, logs, fail_at=None, gpu=8192):
             arc = next(p for p in dest.parent.glob("ffmpeg.*") if p.suffix in (".zip", ".xz"))
             dest.write_text(hashlib.sha256(arc.read_bytes()).hexdigest() + "  " + setup.FFMPEG_URLS["win"].rsplit("/", 1)[1] + "\n")
             return
+        if url.endswith(".sha256"):                       # uv's `<asset>.sha256`: the real hash of the archive
+            import hashlib
+            arc = next(p for p in dest.parent.glob("uv.*") if p.suffix in (".zip", ".gz"))
+            dest.write_text(hashlib.sha256(arc.read_bytes()).hexdigest() + "  " + url.rsplit("/", 1)[1][:-7] + "\n")
+            return
         with zipfile.ZipFile(dest, "w") as z:
             z.writestr("uv.exe" if "uv" in url else ("it/pyproject.toml" if "index-tts" in url else "bin/ffmpeg.exe"),
                        "x" * 200_000)
