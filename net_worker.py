@@ -977,6 +977,27 @@ def set_transfer_policy(api_base):
     _transfer_api["loopback"] = _is_loopback(host)
 
 
+def _resolve_ips(host):
+    """Every address `host` resolves to here, or [] when it does not resolve (the connection then fails by itself, or
+    goes through a proxy that does its own lookup)."""
+    try:
+        return [ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
+    except (OSError, UnicodeError, ValueError):
+        return []
+
+
+def _resolves_local(host, resolve=None):
+    """True when a host NAME points at this machine or its network (e.g. 127.0.0.1.nip.io): the literal check alone
+    let such a name through. An IP literal is judged by _host_is_local."""
+    h = (host or "").strip("[]").rstrip(".")
+    try:
+        ipaddress.ip_address(h.split("%")[0])
+        return False
+    except ValueError:
+        pass
+    return any(_host_is_local(ip) for ip in (resolve or _resolve_ips)(h))
+
+
 def check_url(url):
     """Only https:// URLs (loopback http:// when the site address itself is loopback, for tests) may be opened. Any
     other scheme (file:, ftp:, data:, ...) is refused, and so is a link to this machine or its network unless the
@@ -990,6 +1011,8 @@ def check_url(url):
         local_ok = True
     else:
         local_ok = not _host_is_local(host)
+        if local_ok and parts.scheme == "https" and host and _resolves_local(host):
+            local_ok = False
     if parts.scheme == "https" and host and local_ok:
         return url
     if parts.scheme == "http" and host in LOOPBACK and _transfer_api["loopback"]:

@@ -1,5 +1,6 @@
 """Board data: the worker's own log, one nvidia-smi reading, and the public queue figures.
 Also what the live board shows: words, audio minutes, history and events."""
+import calendar
 import json
 import os
 import re
@@ -20,13 +21,21 @@ BUCKET_SECONDS = 600
 BUCKETS = 12                                        # 2 hours of 10-minute buckets
 
 
+def _epoch(stamp):
+    """'2026-11-11T10:00:00' (UTC) -> epoch seconds. About 10x quicker than strptime, which the board paid per log line."""
+    if len(stamp) != 19 or stamp[4] != "-" or stamp[7] != "-" or stamp[10] != "T" or stamp[13] != ":" or stamp[16] != ":":
+        raise ValueError(stamp)
+    return float(calendar.timegm((int(stamp[0:4]), int(stamp[5:7]), int(stamp[8:10]),
+                                  int(stamp[11:13]), int(stamp[14:16]), int(stamp[17:19]), 0, 0, 0)))
+
+
 def parse_line(line):
     """'2026-11-11T10:00:00Z claim job=ab attempt=1 lines=12' -> (epoch, event, {kv}) or None."""
     parts = line.strip().split(" ", 2)
     if len(parts) < 2:
         return None
     try:
-        ts = datetime.strptime(parts[0].rstrip("Z")[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+        ts = _epoch(parts[0].rstrip("Z")[:19])
     except ValueError:
         return None
     kv = {}
@@ -54,23 +63,33 @@ def _flt(v):
         return 0.0
 
 
-_PARSED = {}            # log file path -> ((size, mtime_ns), parsed events); a file is parsed again only when it changes
+_PARSED = {}            # log file path -> [(size, mtime_ns, inode), bytes consumed, parsed events]
 
 
 def _parse_file(f):
+    """Parsed events of one log file. The worker only ever appends to its log, so when a file has grown only the new
+    complete lines are parsed (it used to parse the whole day's log again every time a line was added: several times a
+    minute while a job runs). A file that got shorter is parsed again from the start."""
     st = f.stat()
-    stamp = (st.st_size, st.st_mtime_ns)
-    hit = _PARSED.get(str(f))
+    stamp = (st.st_size, st.st_mtime_ns, st.st_ino)
+    key = str(f)
+    hit = _PARSED.get(key)
     if hit and hit[0] == stamp:
-        return hit[1]
-    events = []
-    with open(f, encoding="utf-8", errors="replace") as fh:
-        for ln in fh:
-            p = parse_line(ln)
-            if p:
-                p[2]["job"] = p[2].get("job", "-")
-                events.append(p)
-    _PARSED[str(f)] = (stamp, events)
+        return hit[2]
+    if hit and hit[0][2] == st.st_ino and st.st_size >= hit[1]:
+        offset, events = hit[1], hit[2]
+    else:
+        offset, events = 0, []
+    with open(f, "rb") as fh:
+        fh.seek(offset)
+        data = fh.read()
+    end = data.rfind(b"\n") + 1                       # a half-written last line waits for the next read
+    for ln in data[:end].decode("utf-8", errors="replace").splitlines():
+        p = parse_line(ln)
+        if p:
+            p[2]["job"] = p[2].get("job", "-")
+            events.append(p)
+    _PARSED[key] = [stamp, offset + end, events]
     return events
 
 
