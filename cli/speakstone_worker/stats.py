@@ -144,6 +144,9 @@ def summarize(events, now, avg_job_seconds_default=60.0):
                 out["events"].append((ts, "paused", "another program is using the graphics card", ""))
             elif reason != "yield" and out["idle_reason"] == "yield":
                 out["events"].append((ts, "resumed", "the graphics card is free again", "carrying on"))
+            if reason == "model_mismatch" and out["idle_reason"] != "model_mismatch":    # once, when it starts
+                out["events"].append((ts, "error", "work is waiting, but not for this PC's voice model files",
+                                      "restart; ask on Discord if it stays"))
             if reason == "update_required" and not any(e[1] == "update" for e in out["events"][-3:]):
                 out["events"].append((ts, "update", "this version is too old for new work", "it updates itself"))
             out["idle_reason"] = reason

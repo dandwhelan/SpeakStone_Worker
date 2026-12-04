@@ -61,7 +61,8 @@ def until_label(until):
 
 
 IDLE_STATUS = {"yield": "Paused for another program using the graphics card", "vram": "Waiting for the graphics card",
-               "update_required": "Updating to a newer version"}
+               "update_required": "Updating to a newer version",
+               "model_mismatch": "No work: this PC's voice model differs from the queue's"}
 
 
 def status_for(running, making, paused, updating=False, drain=None, until=None, foreign=False, lines=0,

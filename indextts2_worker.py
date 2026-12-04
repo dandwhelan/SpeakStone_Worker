@@ -834,6 +834,38 @@ def serve(device="cuda", ref_cache=None, stdin=None, load=None, runner=None):
 # net_worker.compute_model_hash reports in place of the converted file's, so the hash every job is pinned to holds.
 FP16_NOTE = ".fp16.json"
 SHRINK_FILES = ("gpt.pth",)
+# Only one conversion at a time per model folder. Two workers on one install used to convert together: torch.save names
+# the records inside the file after the file it writes (gpt.pth.<pid>.part), so each run made different bytes, and the
+# note could end up describing the other run's file. The model hash then no longer matched and the queue served nothing
+# (2026-11-29, two workers on one laptop). A lock older than SHRINK_LOCK_STALE is left by a run that died and is taken.
+SHRINK_LOCK = ".shrink.lock"
+SHRINK_LOCK_STALE = 2 * 3600
+
+
+def _take_shrink_lock(d):
+    """-> (lock path, None) when this process now holds it, else (None, "busy" | "unwritable"). A stale lock is taken
+    over, and the temp folders its run left are removed. Never raises."""
+    lock = d / SHRINK_LOCK
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > SHRINK_LOCK_STALE:
+                    lock.unlink()
+                    for old in d.glob(".shrink.*"):
+                        if old.is_dir():
+                            shutil.rmtree(old, ignore_errors=True)
+                    continue
+            except OSError:
+                pass
+            return None, "busy"
+        except OSError:
+            return None, "unwritable"
+        with os.fdopen(fd, "w") as f:
+            f.write(f"{os.getpid()} {int(time.time())}\n")
+        return lock, None
+    return None, "busy"
 
 
 def _sha256(path):
@@ -857,6 +889,32 @@ def shrink_model(model_dir):
             note = {}
     except (OSError, ValueError):
         note = {}
+    if all(not (d / n).is_file() or (note.get(n) or {}).get("fp16_size") == (d / n).stat().st_size
+           for n in SHRINK_FILES):
+        print("[shrink] already float16", flush=True)
+        return 0
+    lock, why = _take_shrink_lock(d)
+    if lock is None:
+        print("[shrink] another worker is converting this model; left to it" if why == "busy"
+              else "[shrink] cannot write in the model folder; left as it is", flush=True)
+        return 0
+    try:
+        return _shrink_locked(d, note_path)
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+
+def _shrink_locked(d, note_path):
+    # Read the note again under the lock: another worker may have finished converting since the first look.
+    try:
+        note = json.loads(note_path.read_text(encoding="utf-8"))
+        if not isinstance(note, dict):
+            note = {}
+    except (OSError, ValueError):
+        note = {}
     rc = 0
     for name in SHRINK_FILES:
         src = d / name
@@ -869,7 +927,10 @@ def shrink_model(model_dir):
         if shutil.disk_usage(d).free < size * 0.6 + 512 * 1024 ** 2:
             print(f"[shrink] {name}: not enough free space to convert, left as it is", flush=True)
             continue
-        part = d / f"{name}.{os.getpid()}.part"
+        # Written under its own name in a private folder (a dot folder, outside the model hash): torch.save names the
+        # records inside after the file, so a fixed name makes every conversion of the same weights the same bytes.
+        tmpdir = d / f".shrink.{os.getpid()}"
+        part = tmpdir / name
         try:
             orig_sha = _sha256(src)
             try:
@@ -886,6 +947,7 @@ def shrink_model(model_dir):
                 print(f"[shrink] {name}: holds no float32 weights, left as it is", flush=True)
                 continue
             out = dict(ck, model=half) if sd is not ck else half
+            tmpdir.mkdir(exist_ok=True)
             torch.save(out, str(part))
             del ck, sd, out
             back = torch.load(str(part), map_location="cpu")
@@ -906,10 +968,7 @@ def shrink_model(model_dir):
             print(f"[shrink] {name}: not converted: {e}", file=sys.stderr, flush=True)
             rc = 1
         finally:
-            try:
-                part.unlink()
-            except OSError:
-                pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
     return rc
 
 

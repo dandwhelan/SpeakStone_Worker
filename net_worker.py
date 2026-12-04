@@ -45,7 +45,7 @@ from pathlib import Path
 
 # ----------------------------------------------------------------------------------------------- constants
 PROTOCOL = 1
-WORKER_VERSION = "1.2.30"
+WORKER_VERSION = "1.2.31"
 RECIPE = "idx2-v1"
 ENGINE = "indextts2"
 DEFAULT_API_BASE = "https://speakstone.beanw.co.uk"
@@ -476,7 +476,8 @@ def cleanup_after_update(work, install, model_dir, now=None):
     nothing to do, and the first start after an update is when there is). -> bytes freed. Never raises.
       - refs/ and ref_wav_cache/ in the work folder: voices kept on disk before 1.2.27
       - uv_cache/ in the install: wheels only a re-install needs, which an interrupted setup could leave behind
-      - *.part files in the model folder: a model conversion that was stopped part-way"""
+      - *.part files and .shrink.<pid> folders in the model folder: a model conversion that was stopped part-way
+        (folders only while no conversion holds the lock)"""
     now = time.time() if now is None else now
     freed = 0
     try:
@@ -490,11 +491,17 @@ def cleanup_after_update(work, install, model_dir, now=None):
             n = _tree_bytes(uv)
             shutil.rmtree(uv, ignore_errors=True)
             freed += 0 if uv.exists() else n
+        lock = Path(model_dir) / SHRINK_LOCK
+        converting = lock.exists() and now - lock.stat().st_mtime <= SHRINK_LOCK_STALE
         for e in os.scandir(model_dir):
             if e.is_file() and e.name.endswith(".part") and now - e.stat().st_mtime > LEFTOVER_MIN_AGE:
                 n = e.stat().st_size
                 os.unlink(e.path)
                 freed += n
+            elif e.is_dir() and e.name.startswith(".shrink.") and not converting:
+                n = _tree_bytes(Path(e.path))
+                shutil.rmtree(e.path, ignore_errors=True)
+                freed += 0 if os.path.exists(e.path) else n
     except OSError:
         pass
     freed += drop_unused_packages(install)
@@ -764,6 +771,8 @@ def list_model_files(model_dir):
 
 
 FP16_NOTE = ".fp16.json"     # written by indextts2_worker.py --shrink-model; the same name lives there
+SHRINK_LOCK = ".shrink.lock" # held by indextts2_worker.py while it converts; the same name and age limit live there
+SHRINK_LOCK_STALE = 2 * 3600
 
 
 def read_fp16_note(model_dir):
@@ -775,6 +784,60 @@ def read_fp16_note(model_dir):
     return note if isinstance(note, dict) else {}
 
 
+# Float16 gpt.pth files whose contents are known, by torch_zip_content_sha256 -> the float32 original they were made from
+# (IndexTeam/IndexTTS-2 gpt.pth). Until 1.2.31 the bytes of a converted file depended on the process that wrote it
+# (torch.save names the records inside after the file), so two workers converting one install together could leave a
+# note that names the other run's file: same weights, other bytes, and a model hash the queue does not serve. The
+# content hash ignores those record names, so such a file is still recognised as the known conversion.
+KNOWN_FP16_CONTENT = {
+    "4d0ba27e7ffe18c7d7397aa8e75df921ad0b3b89301387860c6759a83741ff8a":
+        ("baaaeb8b56328da81731dc540a85a7dee32eca9da28f174b05757cb651c602a4", 3484663079),
+}
+
+
+def torch_zip_content_sha256(path):
+    """sha256 of a torch.save zip with the archive folder name taken off each record: record name, size and bytes, in
+    name order. -> hex, or None when the file is not such a zip. Never raises."""
+    import zipfile
+    try:
+        h = hashlib.sha256()
+        with zipfile.ZipFile(str(path)) as z:
+            infos = z.infolist()
+            if not infos or not all("/" in i.filename for i in infos):
+                return None
+            for short, info in sorted(((i.filename.split("/", 1)[1], i) for i in infos), key=lambda t: t[0]):
+                h.update(short.encode("utf-8") + b"\0" + str(info.file_size).encode("ascii") + b"\0")
+                with z.open(info) as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+        return h.hexdigest()
+    except Exception:       # noqa: BLE001 - any unreadable file is simply not recognised
+        return None
+
+
+def repair_fp16_note(model_dir, rel, digest=None, hash_file=sha256_file):
+    """The note's entry for `rel` names other bytes than the file on disk (two workers converted together before
+    1.2.31). When the file is the known conversion of the original the note names (KNOWN_FP16_CONTENT), rewrite the
+    entry to describe this file. -> the repaired entry, or None (nothing written). Never raises."""
+    try:
+        note = read_fp16_note(model_dir)
+        n = note.get(rel)
+        path = os.path.join(str(model_dir), *rel.split('/'))
+        if not isinstance(n, dict) or not os.path.isfile(path):
+            return None
+        known = KNOWN_FP16_CONTENT.get(torch_zip_content_sha256(path))
+        if not known or n.get("sha256") not in (None, known[0]) or n.get("size") not in (None, known[1]):
+            return None
+        fixed = {"sha256": known[0], "size": known[1], "fp16_sha256": digest or hash_file(path),
+                 "fp16_size": os.path.getsize(path)}
+        if fixed != n:
+            note[rel] = fixed
+            atomic_write_json(Path(model_dir) / FP16_NOTE, note)
+        return fixed
+    except Exception:       # noqa: BLE001 - a repair that cannot be made leaves the note as it was
+        return None
+
+
 def compute_model_hash(model_dir, cache_path=None, hash_file=sha256_file, progress=None):
     """The model's identity, which every job is pinned to. A checkpoint stored as float16 (indextts2_worker.py
     --shrink-model) makes the same model as its float32 original, so it is hashed as that original: the note gives the
@@ -784,7 +847,10 @@ def compute_model_hash(model_dir, cache_path=None, hash_file=sha256_file, progre
     if cache_path:
         try:
             cached = json.loads(Path(cache_path).read_text(encoding="utf-8"))
-            if cached.get("files") == files and re.match(r"^sha256:[0-9a-f]{64}$", str(cached.get("hash", ""))):
+            # The note is part of the key: a cache written before a note repair (or by an older version, which kept
+            # no note here) must not hand back the hash the broken note gave.
+            if (cached.get("files") == files and cached.get("note") == note
+                    and re.match(r"^sha256:[0-9a-f]{64}$", str(cached.get("hash", "")))):
                 return cached["hash"]
         except (OSError, ValueError, AttributeError):
             pass
@@ -797,12 +863,18 @@ def compute_model_hash(model_dir, cache_path=None, hash_file=sha256_file, progre
         if (isinstance(n, dict) and n.get("fp16_sha256") == digest and n.get("fp16_size") == size
                 and HASH_RE.match(str(n.get("sha256", ""))) and isinstance(n.get("size"), int)):
             digest, size = n["sha256"], n["size"]
+        elif isinstance(n, dict):
+            # The note says this file was converted but names other bytes: see KNOWN_FP16_CONTENT.
+            fixed = repair_fp16_note(model_dir, rel, digest=digest)
+            if fixed and fixed["fp16_sha256"] == digest and fixed["fp16_size"] == size:
+                note[rel] = fixed
+                digest, size = fixed["sha256"], fixed["size"]
         lines.append(f"{digest} {size} {rel}\n")
     h = "sha256:" + hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
     if cache_path:
         try:
             Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(cache_path, {"files": files, "hash": h})
+            atomic_write_json(cache_path, {"files": files, "note": note, "hash": h})
         except OSError:
             pass
     return h
@@ -1930,11 +2002,20 @@ class Worker:
 
     def shrink_model(self, mdir):
         """Once per install: store gpt.pth as float16 (1.7 GB saved, the same model). Needs torch, so it runs in the
-        engine's Python. A second worker on the same install that starts meanwhile simply finds the file still float32
-        and hashes it as such; the result is the same hash. SSW_SHRINK_MODEL=0 turns it off. Never raises."""
+        engine's Python. Only one process converts (the engine holds SHRINK_LOCK); a worker that finds another one
+        converting waits for it, so it never hashes the model while the file is being replaced. A note left naming
+        another run's file is repaired first (repair_fp16_note). SSW_SHRINK_MODEL=0 turns conversion off. Never
+        raises."""
+        note = read_fp16_note(mdir).get("gpt.pth") or {}
+        try:
+            if note and (mdir / "gpt.pth").is_file() and note.get("fp16_size") != (mdir / "gpt.pth").stat().st_size:
+                if repair_fp16_note(mdir, "gpt.pth"):
+                    self.log.event("model", None, state="note_repaired")
+                    note = read_fp16_note(mdir).get("gpt.pth") or {}
+        except OSError:
+            pass
         if os.environ.get("SSW_SHRINK_MODEL", "1") == "0":
             return
-        note = read_fp16_note(mdir).get("gpt.pth") or {}
         try:
             if not (mdir / "gpt.pth").is_file() or note.get("fp16_size") == (mdir / "gpt.pth").stat().st_size:
                 return
@@ -1949,8 +2030,27 @@ class Worker:
             ok, why = r.returncode == 0, (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
         except (OSError, subprocess.SubprocessError) as e:
             ok, why = False, [describe_exc(e)]
-        self.log.event("model", None, state="shrunk" if ok else "shrink_failed", seconds=round(time.time() - t0, 1),
-                       **({} if ok else {"error": why[0][:160]}))
+        skipped = ok and "another worker is converting" in (r.stdout or "")
+        self.log.event("model", None, state="shrink_skipped" if skipped else ("shrunk" if ok else "shrink_failed"),
+                       seconds=round(time.time() - t0, 1), **({} if ok else {"error": why[0][:160]}))
+        self.wait_for_conversion(mdir)
+
+    SHRINK_POLL = 5
+
+    def wait_for_conversion(self, mdir):
+        """While another process holds a fresh SHRINK_LOCK, wait (at most SHRINK_TIMEOUT): hashing gpt.pth while it is
+        replaced would pair the float16 bytes with the float32 file list. Never raises."""
+        lock, t0, told = Path(mdir) / SHRINK_LOCK, time.time(), False
+        while time.time() - t0 < self.SHRINK_TIMEOUT:
+            try:
+                if time.time() - lock.stat().st_mtime > SHRINK_LOCK_STALE:
+                    return
+            except OSError:
+                return
+            if not told:
+                self.log.event("model", None, state="waiting_for_conversion")
+                told = True
+            time.sleep(self.SHRINK_POLL)
 
     # ---- startup (8.3 step 1)
     def startup(self):

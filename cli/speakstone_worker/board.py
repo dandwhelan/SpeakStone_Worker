@@ -28,6 +28,8 @@ WAIT_TEXT = {
     "yield": "Paused: another program on this PC is using the graphics card. It carries on by itself.",
     "vram": "Waiting: the graphics card's memory is in use by another program.",
     "update_required": "This version is too old for new work. Updating...",
+    "model_mismatch": "No work for this PC: its voice model files differ from the queue's, though work is waiting. "
+                      "Restart the worker; if this stays, ask on the SpeakStone Discord.",
 }
 
 
