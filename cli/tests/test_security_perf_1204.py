@@ -123,3 +123,115 @@ def test_a_log_that_shrank_is_parsed_again(tmp_path):
     assert len(stats.read_events(d)) == 2
     f.write_text("2026-12-04T11:00:00Z idle reason=x\n")
     assert [e[1] for e in stats.read_events(d)] == ["idle"]
+
+
+# ---- keep-alive: http_request reuses one connection for calls close together
+import threading  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+
+class _KeepAlive(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    peers = []
+
+    def _answer(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        got = self.rfile.read(n) if n else b""
+        _KeepAlive.peers.append((self.command, self.client_address[1], got, self.headers.get("Content-Type")))
+        body = b'{"ok":true}' if self.path != "/big" else b"x" * 5000
+        self.send_response(302 if self.path == "/redir" else 200)
+        if self.path == "/redir":
+            self.send_header("Location", "/elsewhere")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Retry-After", "7")
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_PUT = do_POST = _answer
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def server():
+    _KeepAlive.peers = []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _KeepAlive)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    nw.set_transfer_policy(f"http://127.0.0.1:{srv.server_port}")
+    nw._POOL.close_all()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    nw._POOL.close_all()
+    srv.shutdown()
+
+
+def test_calls_close_together_share_one_connection(server):
+    opened = nw._POOL.opened
+    h = {}
+    assert nw.http_request("POST", server + "/api/worker/upload-urls", data=b"{}", resp_headers=h) == (200, b'{"ok":true}')
+    assert h["retry-after"] == "7"
+    for _ in range(5):
+        assert nw.http_request("PUT", server + "/clip", headers={"Content-Type": "audio/ogg"}, data=b"ogg")[0] == 200
+    assert nw._POOL.opened - opened == 1
+    assert len({port for _, port, _, _ in _KeepAlive.peers}) == 1
+    assert _KeepAlive.peers[1][2:] == (b"ogg", "audio/ogg")
+    assert _KeepAlive.peers[0][3] == "application/x-www-form-urlencoded"        # urllib's default, kept
+
+
+def test_redirect_is_returned_not_followed(server):
+    s, _ = nw.http_request("GET", server + "/redir")
+    assert s == 302 and [p[0] for p in _KeepAlive.peers] == ["GET"]
+
+
+def test_too_long_answer_is_refused_and_connection_dropped(server):
+    with pytest.raises(nw.NetError):
+        nw.http_request("GET", server + "/big", max_bytes=100)
+    opened = nw._POOL.opened
+    nw.http_request("GET", server + "/x")
+    assert nw._POOL.opened - opened == 1                     # the cut-short connection was not reused
+
+
+def test_idle_connection_is_not_reused_after_idle_limit(server, monkeypatch):
+    t = [1000.0]
+    monkeypatch.setattr(nw._POOL, "clock", lambda: t[0])
+    nw.http_request("GET", server + "/x")
+    t[0] += nw.ConnPool.IDLE_SECONDS + 1
+    opened = nw._POOL.opened
+    nw.http_request("GET", server + "/x")
+    assert nw._POOL.opened - opened == 1
+
+
+def test_connection_closed_by_server_is_replaced_once(server):
+    nw.http_request("GET", server + "/x")
+    for lst in nw._POOL._idle.values():                      # the server drops it while it sits idle
+        for c, _ in lst:
+            c.sock.shutdown(2)
+    assert nw.http_request("PUT", server + "/clip", data=b"a")[0] == 200
+
+
+def test_connection_refused_is_a_net_error():
+    nw.set_transfer_policy("http://127.0.0.1:1")
+    with pytest.raises(nw.NetError):
+        nw.http_request("GET", "http://127.0.0.1:1/x", timeout=2)
+
+
+# ---- the background loop's three log questions read the logs once
+def test_log_summaries_are_shared_until_a_log_changes(tmp_path, monkeypatch):
+    from speakstone_worker import cli
+    d = tmp_path / "work" / "logs"
+    d.mkdir(parents=True)
+    f = d / "worker_2026-12-04.log"
+    f.write_text("2026-12-04T10:00:00Z claim job=a lines=12\n", encoding="utf-8")
+    calls = []
+    real = stats.summarize
+    monkeypatch.setattr(stats, "summarize", lambda *a, **k: calls.append(1) or real(*a, **k))
+    cli._SUMMARY_MEMO.clear()
+    now = stats._epoch("2026-12-04T10:00:30")
+    assert cli.job_running_now(tmp_path, now=now) is True
+    assert cli.job_lines_now(tmp_path, now=now) == 12
+    assert cli.idle_reason_now(tmp_path, now=now) is None
+    assert len(calls) == 1
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write("2026-12-04T10:00:40Z complete job=a ok=12 held=0\n")
+    assert cli.job_running_now(tmp_path, now=now) is False
+    assert len(calls) == 2
