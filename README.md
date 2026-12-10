@@ -115,7 +115,9 @@ Get-FileHash .\SpeakStoneWorker-windows.exe -Algorithm SHA256
 - The voice lines it made, and only what the queue needs to hand out the right work: how much memory the graphics
   card has and how busy it is, whether the PC runs Windows or Linux, and the Worker's version. Not your PC's name,
   not the graphics card's model, not your Windows build. Helpers appear on the
-  [network page](https://speakstone.beanw.co.uk/network) under a made-up label you can rename.
+  [network page](https://speakstone.beanw.co.uk/network) and in the
+  [Hall of Fame](https://speakstone.beanw.co.uk/hall-of-fame) by number until they choose a name in Settings [4];
+  the menu suggests it until then.
 
 **The voices it works with stay private**
 - Each job comes with a few short voice samples to speak with. Some may be recordings people donated of their own

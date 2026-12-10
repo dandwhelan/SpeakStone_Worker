@@ -1146,7 +1146,8 @@ def settings_menu(console, install, st, flow=None, working=lambda: False):
         sched = f"{st['pause_from']} - {st['pause_to']}" if st["pause_from"] and st["pause_to"] else "none"
         console.print(f"  [{board.GOLD}][2][/] Daily pause (no work in this window): [bold]{sched}[/]")
         console.print(f"  [{board.GOLD}][3][/] Uninstall the service")
-        console.print(f"  [{board.GOLD}][4][/] Worker label: [bold]{identity.describe(install)}[/]")
+        console.print(f"  [{board.GOLD}][4][/] Worker label: [bold]{escape(identity.describe(install))}[/]"
+                      + (f" [{board.AMBER}]({identity.NAME_HINT})[/]" if identity.name_hidden(install) else ""))
         console.print(f"  [{board.GOLD}][5][/] Workers on this card: [bold]{st['workers']}[/]")
         console.print(f"  [{board.GOLD}][6][/] Remove SpeakStone Worker from this PC (deletes every downloaded file)")
         console.print(f"  [{board.GOLD}][7][/] Update automatically: [bold]{'on' if st['auto_update'] else 'off'}[/]")
@@ -1284,7 +1285,11 @@ def send_wow_text_now(console, install, st, sender=wowtext.collect_and_send, wai
 
 def rename_flow(console, install, ask=input, renamer=identity.rename):
     """Settings > 4: show the label, ask for a new one, send it to the site. Returns the sentence to show."""
-    console.print(f"Worker label: {identity.describe(install)}")
+    console.print(f"Worker label: {escape(identity.describe(install))}")
+    if identity.name_hidden(install):
+        console.print("The site lists this PC by number until you choose a name. A name you choose here is shown in "
+                      "the Hall of Fame and on the network page, with the lines this PC has made. Typing the current "
+                      "name again shows it as it is.")
     console.show_cursor(True)
     text = ask("New name (Enter to keep): ").strip()
     if not text:
@@ -2408,7 +2413,8 @@ def main(argv=None):
                     addon_alert = addons.addon_alerts(install, st)["summary"]
                 except Exception:
                     addon_alert = ""
-                console.print(board.menu_panel(service.is_installed(), flow.version, worker_label(install), addon_alert))
+                console.print(board.menu_panel(service.is_installed(), flow.version, worker_label(install), addon_alert,
+                                               identity.NAME_HINT if identity.name_hidden(install) else ""))
                 with KeyReader() as keys:
                     choice = keys.wait()
             if choice == "u" and flow.release:

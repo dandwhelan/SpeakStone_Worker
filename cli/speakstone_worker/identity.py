@@ -75,6 +75,8 @@ def fetch(base, key, opener=open_url, timeout=TIMEOUT):
     out = {"label": data["label"].strip()[:80], "tier": tier if isinstance(tier, str) else ""}
     if data.get("purpose") in ("gpu", "text"):          # the site says which kind of key this is (2026-11-25)
         out["purpose"] = data["purpose"]
+    if isinstance(data.get("label_public"), bool):      # whether the site shows the name (2026-12-10)
+        out["label_public"] = data["label_public"]
     return out
 
 
@@ -84,6 +86,8 @@ def save(install, info, now, enrolled="enrolled.json"):
     d.update({"label": info["label"], "tier": info.get("tier") or d.get("tier"), "checked_at": now})
     if info.get("purpose"):
         d["purpose"] = info["purpose"]
+    if isinstance(info.get("label_public"), bool):
+        d["label_public"] = info["label_public"]
     d.pop("key", None)
     path = Path(install) / enrolled
     try:
@@ -186,13 +190,31 @@ def rename(install, base, name, opener=open_url, timeout=10.0, now=None, config=
     if not isinstance(label, str) or not label.strip():
         return False, "The site's answer was not understood."
     tier = data.get("tier")
-    if not given:
-        save(install, {"label": label.strip()[:80], "tier": tier if isinstance(tier, str) else ""},
+    if not given:                                   # a name the worker chose is shown on the site from now on
+        save(install, {"label": label.strip()[:80], "tier": tier if isinstance(tier, str) else "", "label_public": True},
              time.time() if now is None else now, enrolled)
     return True, f"Renamed to {label.strip()[:80]}"
 
 
 DEFAULT_LABEL = re.compile(r"^Worker \d+$")      # what the site names a new worker; not worth carrying across
+
+
+def name_hidden(install):
+    """True when the site lists this worker by number, not by name: the Hall of Fame and the network page show only a
+    name the worker chose here (a label typed by the owner, or the site's own "Worker N", stays private). The menu then
+    suggests choosing one. A site older than 2026-12-10 does not say; then only "Worker N" counts as unchosen. A
+    text-upload key and a rented card are never listed by name, so they get no hint."""
+    info = cached(install)
+    label = str(info.get("label") or "")
+    if not label or info.get("purpose") == "text" or info.get("tier") == "rented":
+        return False
+    shown = info.get("label_public")
+    if isinstance(shown, bool):
+        return not shown
+    return bool(DEFAULT_LABEL.match(label))
+
+
+NAME_HINT = "choose a name to be credited in the Hall of Fame"
 
 
 def carry_name(install, base, old_label, old_key, renamer=None):
