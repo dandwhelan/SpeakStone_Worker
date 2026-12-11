@@ -487,6 +487,10 @@ def entry_sent_keys(kind, key, entry):
     elif kind in ("gossip", "npcChat"):
         tag = "g" if kind == "gossip" else "c"
         out += [sent_key(tag, key, t) for t in _texts(entry.get("texts")) if isinstance(t, str)]
+        if kind == "gossip" and isinstance(entry.get("options"), dict):
+            # Gossip options (add-on 6.4), by gossipOptionID: cleared one by one, like the lines beside them.
+            out += [sent_key("o", key, i) for i in entry["options"]
+                    if isinstance(i, int) and not isinstance(i, bool)]
     elif kind == "itemText":
         pages = entry.get("pages")
         if isinstance(pages, dict):
