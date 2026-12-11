@@ -1288,8 +1288,8 @@ def rename_flow(console, install, ask=input, renamer=identity.rename):
     console.print(f"Worker label: {escape(identity.describe(install))}")
     if identity.name_hidden(install):
         console.print("The site lists this PC by number until you choose a name. A name you choose here is shown in "
-                      "the Hall of Fame and on the network page, with the lines this PC has made. Typing the current "
-                      "name again shows it as it is.")
+                      "the Hall of Fame and on the network page, with the voice lines this PC made and the WoW text "
+                      "it sent. Typing the current name again shows it as it is.")
     console.show_cursor(True)
     text = ask("New name (Enter to keep): ").strip()
     if not text:

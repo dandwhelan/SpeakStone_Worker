@@ -207,10 +207,11 @@ def name_hidden(install):
     """True when the site lists this worker by number, not by name: the Hall of Fame and the network page show only a
     name the worker chose here (a label typed by the owner, or the site's own "Worker N", stays private). The menu then
     suggests choosing one. A site older than 2026-12-10 does not say; then only "Worker N" counts as unchosen. A
-    text-upload key and a rented card are never listed by name, so they get no hint."""
+    text-upload key gets the hint too: since 2026-12-11 the site credits the WoW text a worker sends under its chosen
+    name, and anonymously until then. A rented card is never listed by name, so it gets none."""
     info = cached(install)
     label = str(info.get("label") or "")
-    if not label or info.get("purpose") == "text" or info.get("tier") == "rented":
+    if not label or info.get("tier") == "rented":
         return False
     shown = info.get("label_public")
     if isinstance(shown, bool):

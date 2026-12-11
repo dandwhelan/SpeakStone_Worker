@@ -33,11 +33,17 @@ def test_an_older_site_that_does_not_say_hints_only_for_worker_n(tmp_path):
     assert not identity.name_hidden(tmp_path)
 
 
-def test_no_hint_without_a_label_for_text_keys_or_rented_cards(tmp_path):
-    assert not identity.name_hidden(tmp_path)
-    enrolled(tmp_path, label="Worker 3", tier="public", purpose="text", label_public=False)
+def test_no_hint_without_a_label_or_for_rented_cards(tmp_path):
     assert not identity.name_hidden(tmp_path)
     enrolled(tmp_path, label="pod:p01", tier="rented", label_public=False)
+    assert not identity.name_hidden(tmp_path)
+
+
+def test_a_text_upload_key_gets_the_hint_too(tmp_path):
+    # 1.2.34: the site credits the WoW text a worker sends under its chosen name, so a text-only install has a reason
+    enrolled(tmp_path, label="Worker 3", tier="public", purpose="text", label_public=False)
+    assert identity.name_hidden(tmp_path)
+    enrolled(tmp_path, label="Quiet Reader", tier="public", purpose="text", label_public=True)
     assert not identity.name_hidden(tmp_path)
 
 
