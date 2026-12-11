@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__
+from . import __version__, dbcache
 from .net import open_url
 
 # add-on saved-variables file -> (its global, the site's name for the game)
@@ -487,6 +487,10 @@ def entry_sent_keys(kind, key, entry):
     elif kind in ("gossip", "npcChat"):
         tag = "g" if kind == "gossip" else "c"
         out += [sent_key(tag, key, t) for t in _texts(entry.get("texts")) if isinstance(t, str)]
+        if kind == "gossip" and isinstance(entry.get("options"), dict):
+            # Gossip options (add-on 6.4), by gossipOptionID: cleared one by one, like the lines beside them.
+            out += [sent_key("o", key, i) for i in entry["options"]
+                    if isinstance(i, int) and not isinstance(i, bool)]
     elif kind == "itemText":
         pages = entry.get("pages")
         if isinstance(pages, dict):
@@ -767,14 +771,17 @@ def recent_uploads(install, n=20):
         return []
 
 
-def collect_and_send(install, base, key, wow_folder="", poster=post_export, roots=None, say=print):
+def collect_and_send(install, base, key, wow_folder="", poster=post_export, roots=None, say=print,
+                     poster_caches=None):
     """Find every SpeakStone saved-variables file, send what is new. -> summary dict."""
     summary = {"files": 0, "entries": 0, "skipped": 0, "uploads": 0, "new": 0, "receipts": 0, "errors": []}
     stores = []                                       # (game, flavour, harvest) read this run, for the receipts
-    files = find_saved_variables(roots if roots is not None else candidate_roots(wow_folder or None))
+    roots = roots if roots is not None else candidate_roots(wow_folder or None)
+    files = find_saved_variables(roots)
     summary["files"] = len(files)
     sent = load_sent(install)
     if not files:
+        _send_caches(install, base, key, roots, summary, poster_caches, say)
         say("No SpeakStone saved text found. Is WoW installed somewhere unusual? Set its folder in Settings [F].")
         # Remember the look, or the automatic send (which waits AUTO_EVERY after the last run) would search every
         # disk again 5 minutes later, for ever, on a PC with no WoW at all (every rented GPU, most Linux boxes).
@@ -830,7 +837,22 @@ def collect_and_send(install, base, key, wow_folder="", poster=post_export, root
                 say(f"{game.name}: {len(keys)} sent lines will be cleared from the add-on at your next login.")
         elif keys and receipt_path(game, flavour).parent.is_dir() and not receipt_path(game, flavour).is_file():
             say(f"{game.name}: update the SpeakStone add-on so it can clear lines that were already sent.")
+    _send_caches(install, base, key, roots, summary, poster_caches, say)
     return summary
+
+
+def _send_caches(install, base, key, roots, summary, poster, say):
+    """The game's own cache of NPC lines (dbcache.py), under the same switch as the add-on's text. Runs even with no
+    add-on installed: the cache fills on its own as anybody plays. Never test realms. Never stops the add-on's send."""
+    try:
+        games = [g for g in find_games(roots) if not is_test_realm(g)]
+        res = dbcache.collect_and_send(install, base, key, games, poster=poster or dbcache.post_rows, say=say,
+                                       log=lambda t: log_upload(install, t))
+    except Exception as e:                            # a bug here must not cost the add-on's upload
+        summary["errors"].append(f"cached game text: {e}")
+        return
+    summary["cacheLines"] = res["sent"]
+    summary["errors"].extend(res["errors"])
 
 
 _HARVEST_CACHE = {}          # path -> ((size, mtime), harvest): the Settings screen redraws often; WoW rewrites rarely

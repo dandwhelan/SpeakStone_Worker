@@ -98,6 +98,16 @@ def test_hash_matches_the_addon():
     assert wowtext.sent_key("q", 5650, "completion", "You have passed my test.") == 2030421999
     assert wowtext.sent_key("g", "npc2104", "Our town’s under the ocean.") == 1032111830
     assert wowtext.sent_key("s", "63_description", 3846) == wowtext.sent_key("s", "63_description", 3846.0)
+    assert wowtext.sent_key("o", 500, 101) == 641118296
+
+
+def test_gossip_options_are_cleared_by_id():
+    # add-on 6.4: an NPC's gossip options are cleared one by one, also on an entry with no lines of its own
+    entry = {"texts": {1: "Hello."}, "options": {101: "Tell me more.", 102: "Bye."}}
+    assert set(wowtext.entry_sent_keys("gossip", 500, entry)) == {
+        wowtext.sent_key("g", 500, "Hello."), wowtext.sent_key("o", 500, 101), wowtext.sent_key("o", 500, 102)}
+    assert wowtext.entry_sent_keys("gossip", 600, {"options": {201: "Only this."}}) == [wowtext.sent_key("o", 600, 201)]
+    assert wowtext.entry_sent_keys("npcChat", 500, entry) == [wowtext.sent_key("c", 500, "Hello.")]
 
 
 def _with_receipt(root, game="_retail_", folder="SpeakStone_Main"):
