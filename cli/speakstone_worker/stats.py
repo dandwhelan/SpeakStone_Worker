@@ -237,13 +237,21 @@ def gpu_total_mib(runner=subprocess.run, env=None):
 
 
 def fetch_queue(api_base, opener=open_url, timeout=8):
-    """Public figures from /api/network/stats. None when unreachable."""
+    """Public figures from /api/network/stats. None when unreachable.
+
+    `online` is the site's own count of helpers seen in the last ten minutes, so two workers on one card are one, as on
+    the network page; `busy` is how many of those are making lines. Either is None when the site does not say."""
     try:
         with opener(api_base.rstrip("/") + "/api/network/stats", timeout=timeout) as r:
             d = json.loads(r.read(2_000_000).decode("utf-8"))
         q = d.get("queue") or {}
+        t = d.get("totals") or {}
+        ws = d.get("workers")
         return {"queued_lines": _int(q.get("queued_lines")) + _int(q.get("in_progress_lines")),
-                "eta_seconds": d.get("eta_seconds")}
+                "eta_seconds": d.get("eta_seconds"),
+                "online": _int(t["workers_active"]) if t.get("workers_active") is not None else None,
+                "busy": sum(1 for w in ws if isinstance(w, dict) and w.get("state") == "working")
+                if isinstance(ws, list) else None}
     except Exception:
         return None
 
