@@ -1297,12 +1297,7 @@ def rename_flow(console, install, ask=input, renamer=identity.rename):
     name, why = identity.check_name(text)
     if not name:
         return why
-    ok, msg = renamer(install, paths.api_base(), name)
-    if ok and identity.read_key(install, identity.CONFIG_2):      # the second worker keeps the same name
-        try:
-            identity.match_second_name(install, paths.api_base())
-        except Exception:
-            pass
+    ok, msg = renamer(install, paths.api_base(), name)    # a paired second worker is shown under this name too
     return msg
 
 
@@ -1365,10 +1360,16 @@ def enroll_second_worker(install):
     env = setup.Env(install, paths.resource_dir(), run=setup.real_run, enroll=do_enroll,
                     api_base=(api if os.environ.get("SPEAKSTONE_API_BASE") else ""), machine_name=host)
     setup.enroll_second(env)
-    try:                                         # same label as the first worker, when the site gave it another
-        identity.match_second_name(install, api)
+    try:                                         # one helper with the first on the site, under the first's name
+        identity.pair_second(install, api)
     except Exception:
         pass
+
+
+def pair_workers_soon(install):
+    """At start, in the background: a second worker set up before 1.2.33 (or whose first got a new key) is linked to
+    the first. Silent; identity.pair_second asks the site only when it has not already said yes."""
+    threading.Thread(target=lambda: identity.pair_second(install, paths.api_base()), daemon=True).start()
 
 
 # ---------------------------------------------------------------- background mode
@@ -2240,6 +2241,7 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
     tray = tray_start(__version__, tray_state_reader(control, st, install), make_tray_actions(install, control, st, flow),
                       paths.assets_dir() / "icon.png", log)
     tray_box[0] = tray
+    pair_workers_soon(install)
     last_making, making_now, next_label, lines_now, reason_now = 0.0, False, 0.0, 0, None
     try:
         while not control.quit:
@@ -2375,6 +2377,7 @@ def main(argv=None):
     looker = None
     labeller = threading.Thread(target=lambda: identity.refresh(install, paths.api_base()), daemon=True)
     labeller.start()                                   # the worker's label, when it is not known yet
+    pair_workers_soon(install)
     if not update.disabled():                          # a short, silent look in the background; never blocks the menu
         looker = threading.Thread(target=lambda: safe_check(flow, install), daemon=True)
         looker.start()
