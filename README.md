@@ -127,7 +127,7 @@ Get-FileHash .\SpeakStoneWorker-windows.exe -Algorithm SHA256
 - It never keeps a voice for later, and it never sends one anywhere. A crash does not write its memory to disk.
 - When someone withdraws their donated voice, every unfinished job using it is cancelled and its copies are deleted
   from the server.
-- Its own log files are kept for three days, and hold counts and timings only: never the text of a line.
+- Its own log files are kept for 14 days, and hold counts and timings only: never the text of a line.
 
 **What it never does**
 - It never edits WoW's own files or your saved games. It writes only to SpeakStone's add-on folders, its own
@@ -270,7 +270,7 @@ weights it runs on are bit-identical. `SSW_SHRINK_MODEL=0` turns the conversion 
   version). A public key sends only the OS family and no machine name or GPU model; own and rented keys also send
   those, for the owner's list.
 - Privacy: the worker key is never logged or printed (only `sswk_` plus the last four characters). The text of a
-  line is never logged. Logs are kept three days. Nothing else on your machine is read or uploaded.
+  line is never logged. Logs are kept 14 days. Nothing else on your machine is read or uploaded.
 - Each start removes what older versions left: the `refs/` and `ref_wav_cache/` folders (clips kept on disk before
   1.2.27), a leftover `uv_cache/`, half-written model files, and triton on Linux.
 

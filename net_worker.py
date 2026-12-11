@@ -46,7 +46,7 @@ from pathlib import Path
 
 # ----------------------------------------------------------------------------------------------- constants
 PROTOCOL = 1
-WORKER_VERSION = "1.2.34"
+WORKER_VERSION = "1.2.35"
 RECIPE = "idx2-v1"
 ENGINE = "indextts2"
 DEFAULT_API_BASE = "https://speakstone.beanw.co.uk"
@@ -324,7 +324,7 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-LOG_KEEP_DAYS = 3       # 14 until 1.2.27: a log names jobs and timings, and older ones help nobody
+LOG_KEEP_DAYS = 14      # 3 from 1.2.27 to 1.2.34: two weeks is what explains a slow week, and a log holds counts and timings only
 
 
 def prune_logs(log_dir, now=None, days=LOG_KEEP_DAYS):
