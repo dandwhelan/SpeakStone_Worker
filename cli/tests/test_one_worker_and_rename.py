@@ -188,7 +188,9 @@ def test_resume_and_lease_lost_wording_and_fail_is_unchanged():
 
 # ------------------------------------------------------------------ 4. the worker's own downloads
 def test_download_figures_count_only_ref_fetch_bytes_for_this_job_and_today():
-    now = time.time()
+    # Noon, not time.time(): "today" starts at local midnight, and the release build for 1.2.33 failed on both
+    # systems because it ran four minutes after midnight, when the event 500 seconds back fell on yesterday.
+    now = stats.local_midnight(time.time()) + 12 * 3600
     events = [ev(now - 500, "ref_fetch", job="old", bytes=5_000_000),
               ev(now - 300, "claim", job="j1", lines=4),
               ev(now - 200, "ref_fetch", job="j1", bytes=400_000),

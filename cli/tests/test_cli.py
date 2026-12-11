@@ -521,7 +521,7 @@ def test_setup_board_renders_ticks_and_bar():
 
 
 def test_summarize_log_events():
-    now = time.time()
+    now = stats.local_midnight(time.time()) + 12 * 3600      # noon: "today" counts from local midnight
     t = lambda off: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - off))
     lines = [f"{t(300)} claim job=job12345678 attempt=1 lines=10",
              f"{t(120)} complete job=job12345678 ok=9 held=1 seconds=42.0 words=300 audio=120",
