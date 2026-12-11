@@ -1146,7 +1146,8 @@ def settings_menu(console, install, st, flow=None, working=lambda: False):
         sched = f"{st['pause_from']} - {st['pause_to']}" if st["pause_from"] and st["pause_to"] else "none"
         console.print(f"  [{board.GOLD}][2][/] Daily pause (no work in this window): [bold]{sched}[/]")
         console.print(f"  [{board.GOLD}][3][/] Uninstall the service")
-        console.print(f"  [{board.GOLD}][4][/] Worker label: [bold]{identity.describe(install)}[/]")
+        console.print(f"  [{board.GOLD}][4][/] Worker label: [bold]{escape(identity.describe(install))}[/]"
+                      + (f" [{board.AMBER}]({identity.NAME_HINT})[/]" if identity.name_hidden(install) else ""))
         console.print(f"  [{board.GOLD}][5][/] Workers on this card: [bold]{st['workers']}[/]")
         console.print(f"  [{board.GOLD}][6][/] Remove SpeakStone Worker from this PC (deletes every downloaded file)")
         console.print(f"  [{board.GOLD}][7][/] Update automatically: [bold]{'on' if st['auto_update'] else 'off'}[/]")
@@ -1284,7 +1285,11 @@ def send_wow_text_now(console, install, st, sender=wowtext.collect_and_send, wai
 
 def rename_flow(console, install, ask=input, renamer=identity.rename):
     """Settings > 4: show the label, ask for a new one, send it to the site. Returns the sentence to show."""
-    console.print(f"Worker label: {identity.describe(install)}")
+    console.print(f"Worker label: {escape(identity.describe(install))}")
+    if identity.name_hidden(install):
+        console.print("The site lists this PC by number until you choose a name. A name you choose here is shown in "
+                      "the Hall of Fame and on the network page, with the lines this PC has made. Typing the current "
+                      "name again shows it as it is.")
     console.show_cursor(True)
     text = ask("New name (Enter to keep): ").strip()
     if not text:
@@ -1292,12 +1297,7 @@ def rename_flow(console, install, ask=input, renamer=identity.rename):
     name, why = identity.check_name(text)
     if not name:
         return why
-    ok, msg = renamer(install, paths.api_base(), name)
-    if ok and identity.read_key(install, identity.CONFIG_2):      # the second worker keeps the same name
-        try:
-            identity.match_second_name(install, paths.api_base())
-        except Exception:
-            pass
+    ok, msg = renamer(install, paths.api_base(), name)    # a paired second worker is shown under this name too
     return msg
 
 
@@ -1360,10 +1360,16 @@ def enroll_second_worker(install):
     env = setup.Env(install, paths.resource_dir(), run=setup.real_run, enroll=do_enroll,
                     api_base=(api if os.environ.get("SPEAKSTONE_API_BASE") else ""), machine_name=host)
     setup.enroll_second(env)
-    try:                                         # same label as the first worker, when the site gave it another
-        identity.match_second_name(install, api)
+    try:                                         # one helper with the first on the site, under the first's name
+        identity.pair_second(install, api)
     except Exception:
         pass
+
+
+def pair_workers_soon(install):
+    """At start, in the background: a second worker set up before 1.2.33 (or whose first got a new key) is linked to
+    the first. Silent; identity.pair_second asks the site only when it has not already said yes."""
+    threading.Thread(target=lambda: identity.pair_second(install, paths.api_base()), daemon=True).start()
 
 
 # ---------------------------------------------------------------- background mode
@@ -2235,6 +2241,7 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
     tray = tray_start(__version__, tray_state_reader(control, st, install), make_tray_actions(install, control, st, flow),
                       paths.assets_dir() / "icon.png", log)
     tray_box[0] = tray
+    pair_workers_soon(install)
     last_making, making_now, next_label, lines_now, reason_now = 0.0, False, 0.0, 0, None
     try:
         while not control.quit:
@@ -2370,6 +2377,7 @@ def main(argv=None):
     looker = None
     labeller = threading.Thread(target=lambda: identity.refresh(install, paths.api_base()), daemon=True)
     labeller.start()                                   # the worker's label, when it is not known yet
+    pair_workers_soon(install)
     if not update.disabled():                          # a short, silent look in the background; never blocks the menu
         looker = threading.Thread(target=lambda: safe_check(flow, install), daemon=True)
         looker.start()
@@ -2408,7 +2416,8 @@ def main(argv=None):
                     addon_alert = addons.addon_alerts(install, st)["summary"]
                 except Exception:
                     addon_alert = ""
-                console.print(board.menu_panel(service.is_installed(), flow.version, worker_label(install), addon_alert))
+                console.print(board.menu_panel(service.is_installed(), flow.version, worker_label(install), addon_alert,
+                                               identity.NAME_HINT if identity.name_hidden(install) else ""))
                 with KeyReader() as keys:
                     choice = keys.wait()
             if choice == "u" and flow.release:

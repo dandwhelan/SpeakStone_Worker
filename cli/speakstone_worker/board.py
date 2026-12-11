@@ -45,7 +45,7 @@ def banner():
     return t
 
 
-def menu_screen(service_installed=False, update_version=None, label="", addon_alert=""):
+def menu_screen(service_installed=False, update_version=None, label="", addon_alert="", name_hint=""):
     t = Text()
     t.append_text(banner())
     t.append("  " + TAGLINE + "\n", style=PARCH)
@@ -53,7 +53,7 @@ def menu_screen(service_installed=False, update_version=None, label="", addon_al
     items = [("1", "Start now", "", DIM),
              ("2", "Uninstall the service" if service_installed else "Install as a service",
               "" if service_installed else "(runs when your PC is idle)", DIM),
-             ("3", "Settings", "", DIM),
+             ("3", "Settings", f"({name_hint})" if name_hint else "", AMBER if name_hint else DIM),
              ("4", "Send my captured WoW text", "(quest, gossip and book text with no voice yet)", DIM),
              ("5", "Manage SpeakStone add-ons",
               f"({addon_alert})" if addon_alert else "(install, update, or ignore)",
@@ -71,9 +71,9 @@ def menu_screen(service_installed=False, update_version=None, label="", addon_al
     return t
 
 
-def menu_panel(service_installed=False, update_version=None, label="", addon_alert=""):
+def menu_panel(service_installed=False, update_version=None, label="", addon_alert="", name_hint=""):
     """The whole menu as ONE panel, printed once; then a single key is read."""
-    return Panel(menu_screen(service_installed, update_version, label, addon_alert), title=f"[{GOLD}]MENU[/]", title_align="left", border_style=GOLD,
+    return Panel(menu_screen(service_installed, update_version, label, addon_alert, name_hint), title=f"[{GOLD}]MENU[/]", title_align="left", border_style=GOLD,
                  box=box.SQUARE, style=f"on {BG}", padding=(0, 1))
 
 

@@ -75,6 +75,8 @@ def fetch(base, key, opener=open_url, timeout=TIMEOUT):
     out = {"label": data["label"].strip()[:80], "tier": tier if isinstance(tier, str) else ""}
     if data.get("purpose") in ("gpu", "text"):          # the site says which kind of key this is (2026-11-25)
         out["purpose"] = data["purpose"]
+    if isinstance(data.get("label_public"), bool):      # whether the site shows the name (2026-12-10)
+        out["label_public"] = data["label_public"]
     return out
 
 
@@ -84,8 +86,15 @@ def save(install, info, now, enrolled="enrolled.json"):
     d.update({"label": info["label"], "tier": info.get("tier") or d.get("tier"), "checked_at": now})
     if info.get("purpose"):
         d["purpose"] = info["purpose"]
+    if isinstance(info.get("label_public"), bool):
+        d["label_public"] = info["label_public"]
     d.pop("key", None)
-    path = Path(install) / enrolled
+    _write(install, enrolled, d)
+    return d
+
+
+def _write(install, name, d):
+    path = Path(install) / name
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -93,7 +102,6 @@ def save(install, info, now, enrolled="enrolled.json"):
         os.replace(tmp, path)
     except OSError:
         pass
-    return d
 
 
 def refresh(install, base, opener=open_url, now=None, timeout=TIMEOUT, force=False):
@@ -186,13 +194,31 @@ def rename(install, base, name, opener=open_url, timeout=10.0, now=None, config=
     if not isinstance(label, str) or not label.strip():
         return False, "The site's answer was not understood."
     tier = data.get("tier")
-    if not given:
-        save(install, {"label": label.strip()[:80], "tier": tier if isinstance(tier, str) else ""},
+    if not given:                                   # a name the worker chose is shown on the site from now on
+        save(install, {"label": label.strip()[:80], "tier": tier if isinstance(tier, str) else "", "label_public": True},
              time.time() if now is None else now, enrolled)
     return True, f"Renamed to {label.strip()[:80]}"
 
 
 DEFAULT_LABEL = re.compile(r"^Worker \d+$")      # what the site names a new worker; not worth carrying across
+
+
+def name_hidden(install):
+    """True when the site lists this worker by number, not by name: the Hall of Fame and the network page show only a
+    name the worker chose here (a label typed by the owner, or the site's own "Worker N", stays private). The menu then
+    suggests choosing one. A site older than 2026-12-10 does not say; then only "Worker N" counts as unchosen. A
+    text-upload key and a rented card are never listed by name, so they get no hint."""
+    info = cached(install)
+    label = str(info.get("label") or "")
+    if not label or info.get("purpose") == "text" or info.get("tier") == "rented":
+        return False
+    shown = info.get("label_public")
+    if isinstance(shown, bool):
+        return not shown
+    return bool(DEFAULT_LABEL.match(label))
+
+
+NAME_HINT = "choose a name to be credited in the Hall of Fame"
 
 
 def carry_name(install, base, old_label, old_key, renamer=None):
@@ -214,14 +240,42 @@ def carry_name(install, base, old_label, old_key, renamer=None):
         return False
 
 
-def match_second_name(install, base, renamer=None):
-    """The second worker on this card carries the same name as the first (owner, 2026-11-25). When the site gave it
-    another label (or the first was renamed since), ask the site to use the first one's. -> True when the two now
-    match. Best effort: no key, no label, a refusal or no connection all leave it as it was."""
-    first = label_of(install)
-    if not first or not read_key(install, CONFIG_2):
+def pair_second(install, base, opener=open_url, timeout=10.0, now=None):
+    """Link the second worker on this card to the first on the site (POST /api/worker/pair, site 2026-12-10). The
+    network page and the Hall of Fame then show the two as one helper, under the first's name, with both workers'
+    lines. Until 1.2.33 the app asked the site to give the second the first's name instead, which the site always
+    refused (two live workers may not share a label), so the second stayed "Worker N" and showed as a helper of its own.
+
+    The second's key is the bearer and the first's goes in the body: holding both is the proof they are one PC.
+    enrolled_2.json keeps the first's worker id once paired, so this asks again only when the first changes (a new
+    key). Best effort: no second key, no connection or a refusal leaves things as they were. -> True when paired."""
+    if not install:
         return False
-    if str(cached(install, ENROLLED_2).get("label") or "") == first:
+    first_key, second_key = read_key(install), read_key(install, CONFIG_2)
+    if not first_key or not second_key or first_key == second_key:
+        return False
+    first_id = str(cached(install).get("worker_id") or "")
+    second = cached(install, ENROLLED_2)
+    if first_id and str(second.get("paired_to") or "") == first_id:
         return True
-    ok, _ = (renamer or rename)(install, base, first, config=CONFIG_2, enrolled=ENROLLED_2)
-    return ok
+    req = urllib.request.Request(base.rstrip("/") + "/api/worker/pair", method="POST",
+                                 data=json.dumps({"first_key": first_key}).encode("utf-8"),
+                                 headers={"Authorization": f"Bearer {second_key}", "Accept": "application/json",
+                                          "Content-Type": "application/json",
+                                          "User-Agent": f"speakstone-worker-cli/{__version__}",
+                                          "X-Worker-Protocol": "1"})
+    try:
+        with opener(req, timeout=timeout) as r:
+            if getattr(r, "status", 200) != 200:
+                return False
+            data = json.loads(r.read(10_000).decode("utf-8"))
+    except Exception:                                   # an older site (404), refused, unreachable: all the same here
+        return False
+    paired_to = data.get("paired_to") if isinstance(data, dict) else None
+    if not isinstance(paired_to, str) or not paired_to:
+        return False
+    d = dict(second)
+    d.update({"paired_to": paired_to[:64], "paired_at": time.time() if now is None else now})
+    d.pop("key", None)
+    _write(install, ENROLLED_2, d)
+    return True

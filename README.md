@@ -55,7 +55,7 @@ closer to the game. Every helper makes that happen sooner.
    and run it. There is nothing to install by hand.
 2. The first start asks which of the three jobs you want (add-on updates, sending WoW text, lending your graphics
    card). Lending the card is only offered with an NVIDIA card of 8 GB or more; on a 16 GB card it suggests running
-   two workers, which share one name on the network page. Then it sets up what you chose by itself: it downloads the voice engine and its files (about 18 GB of disk
+   two workers, which show as one helper, under one name, on the network page and in the Hall of Fame. Then it sets up what you chose by itself: it downloads the voice engine and its files (about 18 GB of disk
    in all) and joins the queue. No account and no sign-up.
 3. That's it. It runs quietly in the background from then on, and the window shows what it is doing whenever you
    open it.
@@ -115,7 +115,9 @@ Get-FileHash .\SpeakStoneWorker-windows.exe -Algorithm SHA256
 - The voice lines it made, and only what the queue needs to hand out the right work: how much memory the graphics
   card has and how busy it is, whether the PC runs Windows or Linux, and the Worker's version. Not your PC's name,
   not the graphics card's model, not your Windows build. Helpers appear on the
-  [network page](https://speakstone.beanw.co.uk/network) under a made-up label you can rename.
+  [network page](https://speakstone.beanw.co.uk/network) and in the
+  [Hall of Fame](https://speakstone.beanw.co.uk/hall-of-fame) by number until they choose a name in Settings [4];
+  the menu suggests it until then.
 
 **The voices it works with stay private**
 - Each job comes with a few short voice samples to speak with. Some may be recordings people donated of their own

@@ -230,26 +230,66 @@ def test_wanted_second_worker_is_added_once_after_setup(tmp_path, monkeypatch):
     assert len(ran) == 1
 
 
-# ---- the second worker's name
-def test_second_worker_is_renamed_to_the_first_ones_label(tmp_path):
-    (tmp_path / "enrolled.json").write_text(json.dumps({"label": "Dusk Hollow"}))
-    (tmp_path / "worker_config_2.json").write_text(json.dumps({"worker_key": "sswk_" + "b" * 43}))
-    (tmp_path / "enrolled_2.json").write_text(json.dumps({"label": "Calm Heron"}))
-    calls = []
-
-    def renamer(install, base, name, config, enrolled):
-        calls.append((name, config, enrolled))
-        identity.save(install, {"label": name}, 0, enrolled)
-        return True, "ok"
-    assert identity.match_second_name(tmp_path, "https://x", renamer=renamer)
-    assert calls == [("Dusk Hollow", "worker_config_2.json", "enrolled_2.json")]
-    assert identity.label_of(tmp_path) == "Dusk Hollow"                             # the first is untouched
-    assert identity.match_second_name(tmp_path, "https://x", renamer=renamer) and len(calls) == 1   # already equal
+# ---- the second worker is one helper with the first (1.2.33: pairing replaces the rename the site always refused)
+FIRST_KEY, SECOND_KEY = "sswk_" + "a" * 43, "sswk_" + "b" * 43
 
 
-def test_no_second_worker_no_rename(tmp_path):
-    (tmp_path / "enrolled.json").write_text(json.dumps({"label": "Dusk Hollow"}))
-    assert not identity.match_second_name(tmp_path, "https://x", renamer=lambda *a, **k: (True, ""))
+class _PairOpener:
+    def __init__(self, body=None, status=200, error=None):
+        self.body, self.status, self.error, self.requests = body, status, error, []
+
+    def __call__(self, req, timeout=None):
+        self.requests.append(req)
+        if self.error:
+            raise self.error
+        r = _Resp(self.body)
+        r.status = self.status
+        return r
+
+
+def _two_workers(tmp_path, first_id="w-first"):
+    (tmp_path / "worker_config.json").write_text(json.dumps({"worker_key": FIRST_KEY}))
+    (tmp_path / "enrolled.json").write_text(json.dumps({"worker_id": first_id, "label": "Dusk Hollow"}))
+    (tmp_path / "worker_config_2.json").write_text(json.dumps({"worker_key": SECOND_KEY}))
+    (tmp_path / "enrolled_2.json").write_text(json.dumps({"worker_id": "w-second", "label": "Worker 8"}))
+
+
+def test_second_worker_is_paired_with_both_keys_and_asked_once(tmp_path):
+    _two_workers(tmp_path)
+    op = _PairOpener({"worker_id": "w-second", "paired_to": "w-first"})
+    assert identity.pair_second(tmp_path, "https://site.test/", opener=op, now=5.0)
+    req = op.requests[0]
+    assert req.full_url == "https://site.test/api/worker/pair" and req.get_method() == "POST"
+    assert req.get_header("Authorization") == f"Bearer {SECOND_KEY}"
+    assert json.loads(req.data) == {"first_key": FIRST_KEY}
+    saved = (tmp_path / "enrolled_2.json").read_text()
+    assert json.loads(saved)["paired_to"] == "w-first" and json.loads(saved)["label"] == "Worker 8"
+    assert FIRST_KEY not in saved and SECOND_KEY not in saved
+    assert identity.pair_second(tmp_path, "https://site.test", opener=op) and len(op.requests) == 1   # already paired
+
+
+def test_a_new_first_key_pairs_again(tmp_path):
+    _two_workers(tmp_path)
+    identity.pair_second(tmp_path, "https://s.test", opener=_PairOpener({"paired_to": "w-first"}))
+    (tmp_path / "enrolled.json").write_text(json.dumps({"worker_id": "w-new", "label": "Dusk Hollow"}))
+    op = _PairOpener({"paired_to": "w-new"})
+    assert identity.pair_second(tmp_path, "https://s.test", opener=op) and len(op.requests) == 1
+
+
+def test_pairing_is_quiet_when_it_cannot(tmp_path):
+    assert not identity.pair_second(tmp_path, "https://s.test", opener=_PairOpener({"paired_to": "x"}))   # no keys
+    assert not identity.pair_second(None, "https://s.test")
+    _two_workers(tmp_path)
+    assert not identity.pair_second(tmp_path, "https://s.test", opener=_PairOpener(error=OSError("down")))
+    assert not identity.pair_second(tmp_path, "https://s.test", opener=_PairOpener({"nonsense": 1}))
+    assert not identity.pair_second(tmp_path, "https://s.test", opener=_PairOpener({"paired_to": "w"}, status=409))
+    assert "paired_to" not in json.loads((tmp_path / "enrolled_2.json").read_text())
+
+
+def test_one_worker_only_never_asks(tmp_path):
+    (tmp_path / "worker_config.json").write_text(json.dumps({"worker_key": FIRST_KEY}))
+    op = _PairOpener({"paired_to": "x"})
+    assert not identity.pair_second(tmp_path, "https://s.test", opener=op) and op.requests == []
 
 
 # ---- a text-upload-only key (light setup)
