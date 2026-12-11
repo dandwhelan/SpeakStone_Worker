@@ -110,6 +110,21 @@ def _n(v):
     return f"{int(v):,}"
 
 
+def online_text(q):
+    """'12 workers, 3 busy' from fetch_queue's figures; '-' until the site has answered."""
+    t = Text()
+    n = (q or {}).get("online")
+    if n is None:
+        t.append("-", style=DIM)
+        return t
+    t.append(_n(n), style=BIG)
+    t.append(" worker" if n == 1 else " workers")
+    busy = q.get("busy")
+    if busy is not None and n:
+        t.append(f", {_n(min(busy, n))} busy", style=GREEN if busy else DIM)
+    return t
+
+
 def render_board(s):
     """`s` is the board state dict built by cli.board_state(). Returns a Layout."""
     since = s.get("since_label") or "this session"
@@ -126,6 +141,8 @@ def render_board(s):
     ql.append(_n(q["queued_lines"]) if q else "-", style=BIG)
     ql.append(" lines\nTime left ")
     ql.append("~ " + format_duration(s.get("time_left")) if s.get("time_left") is not None else "-", style=GOLD)
+    ql.append("\nOnline    ")
+    ql.append_text(online_text(q))
     ql.append("\nSpeed  ")
     ql.append_text(spark(s.get("spark") or []))
     ql.append("\nwords / hour, last 2 h", style=DIM)
@@ -148,7 +165,7 @@ def render_board(s):
         gt.append(f" {g['mem_used_mib'] / 1024:.1f}/{g['mem_total_mib'] / 1024:.0f} GB")
     else:
         gt.append("No graphics card reading yet.", style=DIM)
-    mid = Layout(name="mid", size=7 if g and g.get("util3d_pct") is not None else 6)
+    mid = Layout(name="mid", size=7)           # the queue box's five lines; the GPU box has four, or five with 3D
     mid.split_row(Layout(_panel(ql, "QUEUE / TIME LEFT")), Layout(_panel(gt, "GPU HEALTH")))
 
     now = Text()
