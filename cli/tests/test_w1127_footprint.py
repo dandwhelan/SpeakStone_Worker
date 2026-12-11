@@ -115,8 +115,8 @@ def test_triton_is_uninstalled_with_the_installs_own_uv(tmp_path):
     assert len(seen) == 1
 
 
-def test_logs_are_kept_three_days():
-    assert nw.LOG_KEEP_DAYS == 3
+def test_logs_are_kept_fourteen_days():
+    assert nw.LOG_KEEP_DAYS == 14
 
 
 # ------------------------------------------------------------------ anonymous public keys
