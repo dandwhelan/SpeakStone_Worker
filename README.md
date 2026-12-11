@@ -111,7 +111,8 @@ Get-FileHash .\SpeakStoneWorker-windows.exe -Algorithm SHA256
 **What it sends**
 - The quest, gossip and book text the add-on noted, to the SpeakStone website. With it go the game's language and
   version, the add-on version, and the class, race, sex and faction of the character that read it (never a
-  character or account name).
+  character or account name). It is credited in the Hall of Fame under the name you choose in Settings [4], and
+  sent anonymously until you choose one.
 - The voice lines it made, and only what the queue needs to hand out the right work: how much memory the graphics
   card has and how busy it is, whether the PC runs Windows or Linux, and the Worker's version. Not your PC's name,
   not the graphics card's model, not your Windows build. Helpers appear on the
