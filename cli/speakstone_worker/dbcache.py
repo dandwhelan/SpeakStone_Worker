@@ -11,7 +11,9 @@ What it reads and sends:
   file (items, spells, keys) stays on the PC, and nothing about the account or character is in the file to send.
 - Each row's id, push id and raw bytes. The site decodes them, because the row layout changes with game builds and the
   site can be fixed in one place when it does.
-- Retail only (`_retail_`): test realms are not the live game, and other flavours have their own layouts.
+- Retail (`_retail_`) and WoW Forever (`_forever_`, 1.2.38): the same file format, and Forever's cache holds Forever
+  lines nobody has captured (91 rows on the owner's PC, 2026-12-11). Each is sent as its own flavour, because Forever
+  reuses retail's text ids for its own wordings. Test realms are not the live game; Classic flavours are not read.
 
 The file format (DBCD's HTFXReader, version 9): "XFTH", version, build, a 32-byte hash, then entries of
 "XFTH", region, push id, unique id, table hash, record id, data size, status byte + 3 padding, data.
@@ -40,6 +42,8 @@ ENTRIES = {
     8: (struct.Struct("<IiiIiiB3x"), ("magic", "push", "unique", "table", "record", "size", "status")),
     7: (struct.Struct("<IiIiiB3x"), ("magic", "push", "table", "record", "size", "status")),
 }
+# game folder -> the site's name for the game. Forever's cache is ~15x retail's (other tables), still far under the cap.
+FLAVOURS = {"_retail_": "retail", "_forever_": "forever"}
 MAX_FILE_BYTES = 512 * 1024 * 1024   # far above any real cache; a bigger file is not the game's
 MAX_ROW_BYTES = 16 * 1024            # a BroadcastText row is two short strings and ~46 bytes of numbers
 BATCH_ROWS = 4000                    # ~1 MB of JSON, under the site's limit
@@ -89,12 +93,12 @@ def _walk(raw, entry, names):
 
 
 def find_caches(games):
-    """[(game folder, locale, [paths])] for every retail cache folder under the given game folders.
+    """[(game folder, locale, [paths])] for every retail and Forever cache folder under the given game folders.
     The client writes a DBCache.bin<n>.tmp per session beside the main file and folds it in later (spoken-wow's
     reader found this), so the main file alone can miss the last session or two: every DBCache.bin* is read."""
     out = []
     for game in games:
-        if game.name.lower() != "_retail_":
+        if game.name.lower() not in FLAVOURS:
             continue
         adb = game / "Cache" / "ADB"
         try:
@@ -141,9 +145,11 @@ def read_cache(path):
     return parse(raw)
 
 
-def row_print(locale, row):
-    """What 'already sent' means: this locale, this id, these exact bytes. A changed line is sent again."""
-    return hashlib.sha1(locale.encode() + b"\0" + str(row["id"]).encode() + b"\0" + row["data"]).hexdigest()[:16]
+def row_print(locale, row, flavour="retail"):
+    """What 'already sent' means: this game, this locale, this id, these exact bytes. A changed line is sent again.
+    Retail's prints carry no flavour, as before 1.2.38, so nothing already sent goes again."""
+    game = b"" if flavour == "retail" else flavour.encode() + b"\0"
+    return hashlib.sha1(game + locale.encode() + b"\0" + str(row["id"]).encode() + b"\0" + row["data"]).hexdigest()[:16]
 
 
 def _state_path(install):
@@ -188,7 +194,7 @@ def post_rows(base, key, payload, opener=open_url, timeout=60):
 
 
 def collect_and_send(install, base, key, games, poster=post_rows, say=print, log=None):
-    """Send every BroadcastText row in this PC's retail caches that has not been sent before. -> summary dict."""
+    """Send every BroadcastText row in this PC's retail and Forever caches not sent before. -> summary dict."""
     summary = {"caches": 0, "rows": 0, "sent": 0, "new": 0, "errors": []}
     caches = find_caches(games)
     if not caches:
@@ -196,6 +202,7 @@ def collect_and_send(install, base, key, games, poster=post_rows, say=print, log
     sent = load_sent(install)
     for game, locale, paths in caches:
         where = f"{game.name} cache ({locale})"
+        flavour = FLAVOURS[game.name.lower()]
         parsed = []
         for path in paths:
             try:
@@ -212,11 +219,11 @@ def collect_and_send(install, base, key, games, poster=post_rows, say=print, log
         count = 0
         for build, rows in sorted(merge(parsed).items()):
             summary["rows"] += len(rows)
-            todo = [(r, row_print(locale, r)) for r in rows]
+            todo = [(r, row_print(locale, r, flavour)) for r in rows]
             todo = [(r, fp) for r, fp in todo if fp not in sent]
             for i in range(0, len(todo), BATCH_ROWS):
                 chunk = todo[i:i + BATCH_ROWS]
-                payload = {"protocol": 1, "flavour": "retail", "locale": locale, "build": build,
+                payload = {"protocol": 1, "flavour": flavour, "locale": locale, "build": build,
                            "cacheVersion": version,
                            "rows": [{"id": r["id"], "push": r["push"], "data": base64.b64encode(r["data"]).decode()}
                                     for r, _ in chunk]}

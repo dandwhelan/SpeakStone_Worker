@@ -71,12 +71,32 @@ def make_install(tmp_path, game="_retail_", locale="enUS", raw=None):
     return root
 
 
-def test_find_caches_is_retail_only(tmp_path):
+def test_find_caches_is_retail_and_forever_only(tmp_path):
     root = make_install(tmp_path)
     make_install(tmp_path / "other", game="_classic_era_")
-    games = wowtext.find_games([root, tmp_path / "other" / "World of Warcraft"])
+    make_install(tmp_path / "third", game="_forever_")
+    games = wowtext.find_games([root, tmp_path / "other" / "World of Warcraft", tmp_path / "third" / "World of Warcraft"])
     found = dbcache.find_caches(games)
-    assert [(g.name, loc, [f.name for f in fs]) for g, loc, fs in found] == [("_retail_", "enUS", ["DBCache.bin"])]
+    assert sorted((g.name, loc, [f.name for f in fs]) for g, loc, fs in found) == [
+        ("_forever_", "enUS", ["DBCache.bin"]), ("_retail_", "enUS", ["DBCache.bin"])]
+
+
+def test_forever_is_sent_as_its_own_flavour_and_retail_prints_are_unchanged(tmp_path):
+    # 1.2.38: Forever reuses retail's ids, so the same id and bytes from each game are two different lines
+    root = make_install(tmp_path)
+    (root / "_forever_" / "WTF").mkdir(parents=True)
+    forever = root / "_forever_" / "Cache" / "ADB" / "enUS"
+    forever.mkdir(parents=True)
+    (forever / "DBCache.bin").write_bytes(sample())
+    install = tmp_path / "app"
+    install.mkdir()
+    post = Poster()
+    dbcache.collect_and_send(install, "https://x", "k", wowtext.find_games([root]), poster=post, say=lambda *_: None)
+    assert sorted(p["flavour"] for p in post.calls) == ["forever", "retail"]
+    assert len({len(p["rows"]) for p in post.calls}) == 1
+    row = {"id": 5, "data": b"Hi"}
+    assert dbcache.row_print("enUS", row) == dbcache.row_print("enUS", row, "retail")
+    assert dbcache.row_print("enUS", row, "forever") != dbcache.row_print("enUS", row)
 
 
 def test_session_tmp_files_are_read_and_the_newest_build_wins(tmp_path):
