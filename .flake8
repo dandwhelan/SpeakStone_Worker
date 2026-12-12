@@ -4,6 +4,6 @@ select = F
 exclude = .git,__pycache__,cli/build,cli/dist,.venv,venv
 # these three take the `puts` fixture as an argument after importing it, which pyflakes reads as a redefinition
 per-file-ignores =
-    cli/tests/test_w1118_reliability.py: F811
-    cli/tests/test_w1127_footprint.py: F811
-    cli/tests/test_w1216_jobguard.py: F811
+    test_w1118_reliability.py: F811
+    test_w1127_footprint.py: F811
+    test_w1216_jobguard.py: F811

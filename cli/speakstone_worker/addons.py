@@ -1153,10 +1153,38 @@ def _unlock_file(fh):
     fh.close()
 
 
+MENU_WAIT = 30                     # seconds a menu action waits for a running add-on check before giving up
+LOCK_POLL = 0.25
+WAITING = "add-ons: another add-on update is running; waiting for it to finish..."
+
+
+def _acquire(install, wait, on_wait):
+    """-> the lock file, held together with _RUN_LOCK, or None when another run still has it after `wait` seconds.
+    `on_wait(WAITING)` is called once, when the first try finds it busy and there is time to wait."""
+    deadline = time.monotonic() + wait
+    told = False
+    while True:
+        if _RUN_LOCK.acquire(blocking=False):
+            fh = _lock_file(install)
+            if fh is not None:
+                return fh
+            _RUN_LOCK.release()
+        if time.monotonic() >= deadline:
+            return None
+        if not told and on_wait:
+            told = True
+            try:
+                on_wait(WAITING)
+            except Exception:
+                pass
+        time.sleep(LOCK_POLL)
+
+
 @contextmanager
-def exclusive(install):
+def exclusive(install, wait=0, on_wait=None):
     """Hold the add-on lock (other threads of this process and other processes) for one piece of work.
-    Yields True when held, False when another run has it. Nested use in the same thread is allowed."""
+    Yields True when held, False when another run still has it after `wait` seconds (0: one try, for the background
+    run). Nested use in the same thread is allowed and never waits."""
     if getattr(_HELD, "depth", 0):
         _HELD.depth += 1
         try:
@@ -1164,12 +1192,8 @@ def exclusive(install):
         finally:
             _HELD.depth -= 1
         return
-    if not _RUN_LOCK.acquire(blocking=False):
-        yield False
-        return
-    fh = _lock_file(install)
+    fh = _acquire(install, wait, on_wait)
     if fh is None:
-        _RUN_LOCK.release()
         yield False
         return
     _HELD.depth = 1
@@ -1181,16 +1205,17 @@ def exclusive(install):
         _RUN_LOCK.release()
 
 
-BUSY = "another add-on update is running; try again in a minute"
+BUSY = "another add-on update is still running; try again in a minute"
 
 
 def _locked(busy):
-    """Run an add-on menu action under the add-on lock; when another run has it, return `busy()` with BUSY as
-    its problem instead of touching any folder or the state file."""
+    """Run an add-on menu action under the add-on lock, waiting up to MENU_WAIT seconds for a running check (its `log`
+    says so). When the check still has it, return `busy()` with BUSY as its problem instead of touching any folder or
+    the state file."""
     def wrap(fn):
         @wraps(fn)
         def inner(install, *a, **kw):
-            with exclusive(install) as held:
+            with exclusive(install, wait=MENU_WAIT, on_wait=kw.get("log")) as held:
                 if not held:
                     out = busy()
                     out["problems"] = [BUSY]

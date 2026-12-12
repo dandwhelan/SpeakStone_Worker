@@ -980,7 +980,8 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
                 ge.update(info)
                 pg[gn] = ge
             prev_s["games"] = pg
-            with addons.exclusive(install) as held:
+            with addons.exclusive(install, wait=addons.MENU_WAIT,
+                                  on_wait=lambda text: console.print(escape(text))) as held:
                 if held:
                     try:
                         addons.save_state(install, prev_s)

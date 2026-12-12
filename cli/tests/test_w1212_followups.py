@@ -3,6 +3,7 @@ lock, \\ddd escapes in saved variables are bytes, and the self-update download h
 import io
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -174,7 +175,8 @@ def test_the_lock_nests_in_one_thread_and_is_refused_to_another(tmp_path):
         assert again
 
 
-def test_menu_actions_wait_their_turn_while_a_check_runs(tmp_path):
+def test_menu_actions_give_up_when_a_check_runs_past_the_wait(tmp_path, monkeypatch):
+    monkeypatch.setattr(addons, "MENU_WAIT", 0.05)
     g = make_game(tmp_path, {"SpeakStone_Main": "6.1.2"})
     gh = FakeGitHub(tmp_path, {"SpeakStone_Main": "6.1.2", "SpeakStone_Pack_Legion": "1.0.0"})
     install = tmp_path / "app"
@@ -226,6 +228,30 @@ def test_background_run_writes_state_only_while_holding_the_lock(tmp_path, monke
     assert getattr(addons._HELD, "depth", 0) == 0
 
 
+def test_a_menu_action_waits_for_a_check_that_ends_soon_and_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(addons, "MENU_WAIT", 5)
+    monkeypatch.setattr(addons, "LOCK_POLL", 0.02)
+    g = make_game(tmp_path, {"SpeakStone_Main": "6.1.2"})
+    install = tmp_path / "app"
+    install.mkdir()
+    release, t = _hold_in_thread(install)
+    threading.Timer(0.3, release.set).start()
+    said = []
+    res = addons.uninstall_addons(install, g, ["SpeakStone_Main"], running=lambda _g: False, log=said.append)
+    t.join()
+    assert res["removed"] == ["SpeakStone_Main"] and res["problems"] == []
+    assert said[0] == addons.WAITING and said.count(addons.WAITING) == 1
+
+
+def test_a_free_lock_is_taken_at_once_without_a_waiting_line(tmp_path):
+    g = make_game(tmp_path, {"SpeakStone_Main": "6.1.2"})
+    install = tmp_path / "app"
+    install.mkdir()
+    said = []
+    res = addons.uninstall_addons(install, g, ["SpeakStone_Main"], running=lambda _g: False, log=said.append)
+    assert res["removed"] == ["SpeakStone_Main"] and addons.WAITING not in said
+
+
 def test_background_run_skips_while_a_menu_action_holds_the_lock(tmp_path, monkeypatch):
     install = tmp_path / "app"
     install.mkdir()
@@ -233,7 +259,9 @@ def test_background_run_skips_while_a_menu_action_holds_the_lock(tmp_path, monke
     monkeypatch.setattr(addons, "_check_and_update", lambda *a, **k: ran.append(1))
     release, t = _hold_in_thread(install)
     try:
+        started = time.monotonic()
         assert addons.maybe_update(install, {"wow_folder": ""}) is False
+        assert time.monotonic() - started < 1                        # the background run never waits
     finally:
         release.set()
         t.join()
