@@ -488,9 +488,15 @@ def _rmtree(p):
     shutil.rmtree(p, ignore_errors=True)
 
 
+def _stranded(job, name, target):
+    """True when the player's add-on is only in this job's `old/` folder (moved out, never replaced or put back).
+    Such a job folder must be kept: deleting it would delete the add-on."""
+    return (job / "old" / name).is_dir() and not os.path.lexists(target)
+
+
 def recover(install, games, log=lambda s: None):
     """Finish what a cut-short run left: put back an add-on folder that was moved out and never replaced, then clear
-    the staging folders."""
+    the staging folders. A job whose add-on cannot be put back yet (the folder is locked) is kept for the next run."""
     roots = [Path(install) / STAGE_NAME] + [g / GAME_STAGE_NAME for g in games]
     for root in roots:
         try:
@@ -498,16 +504,21 @@ def recover(install, games, log=lambda s: None):
         except OSError:
             continue
         for job in jobs:
+            keep = False
             try:
                 info = json.loads((job / JOB_NAME).read_text(encoding="utf-8"))
                 target, name = Path(info["addons"]) / info["name"], info["name"]
-                old = job / "old" / name
-                if NAME_RE.match(name) and old.is_dir() and not os.path.lexists(target):
-                    os.rename(old, target)
-                    log(f"add-ons: put {name} back after an update was cut short")
+                if NAME_RE.match(name) and _stranded(job, name, target):
+                    try:
+                        os.rename(job / "old" / name, target)
+                        log(f"add-ons: put {name} back after an update was cut short")
+                    except OSError as e:
+                        keep = True
+                        log(f"add-ons: could not put {name} back yet ({type(e).__name__}); trying again next run")
             except (OSError, ValueError, KeyError, TypeError):
                 pass
-            _rmtree(job)
+            if not keep:
+                _rmtree(job)
         if root.name == GAME_STAGE_NAME:
             try:
                 root.rmdir()
@@ -561,7 +572,12 @@ def update_one(install, game, name, folder, release, running=wow_running_in, dow
         swap_in(job / "new" / name, folder, job / "old" / name, lambda: not running(game))
         return release["version"]
     finally:
-        _rmtree(job)
+        if _stranded(job, name, folder):
+            # swap_in moved the add-on out and could neither move the new one in nor put the old one back. Its only
+            # copy is in this job folder: keep the folder (and its job.json) so recover() puts it back next run.
+            log(f"add-ons: {name} is kept in {job} until it can be put back")
+        else:
+            _rmtree(job)
         if root.name == GAME_STAGE_NAME:
             try:
                 root.rmdir()

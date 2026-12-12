@@ -769,7 +769,7 @@ def _confirm_and_install(console, install, game, chosen, previewer=addons.previe
                   f"Space needed (with staging): [bold]{addons.format_bytes(pv['needed_bytes'])}[/]   "
                   f"Free on drive: [{'green' if pv['enough_space'] else 'red'}]{free_txt}[/]")
     if not pv["enough_space"]:
-        console.print(f"  [red]Warning: free disk space looks too low for this install.[/]")
+        console.print("  [red]Warning: free disk space looks too low for this install.[/]")
     console.show_cursor(True)
     prompt = "Proceed with install? [Y/n]: " if pv["enough_space"] else "Free space is low. Proceed anyway? [y/N]: "
     try:
@@ -869,7 +869,7 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
 
         if base_name not in inst_names and base_name not in ign:
             console.print(f"  [{board.AMBER}]! {escape(addons.friendly_name(base_name))} is not installed in {escape(nice_game)}.[/]")
-            console.print(f"    [dim]Install it with [I] -> base, or pick a preset with [P].[/]\n")
+            console.print("    [dim]Install it with [I] -> base, or pick a preset with [P].[/]\n")
 
         if health_issues:
             console.print(f"  [red]Health issues ({len(health_issues)}) - press [H] to repair:[/]")

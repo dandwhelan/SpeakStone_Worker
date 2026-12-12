@@ -23,6 +23,7 @@ came before it.
 import base64
 import hashlib
 import json
+import math
 import os
 import struct
 import time
@@ -171,6 +172,19 @@ def save_sent(install, sent):
     os.replace(tmp, p)
 
 
+def count_of(counts, name):
+    """A count from the site's answer as a whole number, 0 when missing or not a number. Never raises: the rows are
+    already marked sent when it is read, so an odd figure must not stop the rest of the run."""
+    v = counts.get(name) if isinstance(counts, dict) else None
+    if isinstance(v, bool):
+        return 0
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return int(f) if math.isfinite(f) and f > 0 else 0
+
+
 def post_rows(base, key, payload, opener=open_url, timeout=60):
     """-> (True, counts dict) or (False, sentence). Never includes the key."""
     req = urllib.request.Request(base.rstrip("/") + "/api/worker/dbcache", method="POST",
@@ -238,7 +252,7 @@ def collect_and_send(install, base, key, games, poster=post_rows, say=print, log
                 sent.update(fp for _, fp in chunk)
                 save_sent(install, sent)
                 summary["sent"] += len(chunk)
-                summary["new"] += int(res.get("new", 0) or 0)
+                summary["new"] += count_of(res, "new")
                 count += len(chunk)
             if failed:
                 break

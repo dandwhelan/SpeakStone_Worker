@@ -335,8 +335,9 @@ def parse_saved_variables(text):
             s = m.group(0)
             if s.lower().startswith(("0x", "-0x")):
                 return int(s, 16)
-            f = float(s)
-            return int(f) if f.is_integer() and not re.search(r"[.eE]", s) else f
+            if not re.search(r"[.eE]", s):
+                return int(s)                     # exact: float() loses digits past 2^53
+            return float(s)
         err(f"unexpected {c!r}")
 
     def table(depth):
@@ -705,6 +706,9 @@ def last_run(install):
         return 0.0
 
 
+count_of = dbcache.count_of        # the site's counts as whole numbers; never raises
+
+
 def post_export(base, key, source, opener=open_url, timeout=60):
     """-> (True, counts dict) or (False, sentence). Never includes the key."""
     req = urllib.request.Request(base.rstrip("/") + "/api/worker/harvest", method="POST",
@@ -816,12 +820,12 @@ def collect_and_send(install, base, key, wow_folder="", poster=post_export, root
             save_sent(install, sent)               # after every upload, so a later failure does not resend this one
             summary["uploads"] += 1
             summary["entries"] += len(fps)
-            summary["new"] += int(res.get("new", 0) or 0)
-            say(f"{where}: sent {len(fps)} captured entries "
-                f"({res.get('new', 0)} new lines, {res.get('known', 0)} already known).")
+            new, known = count_of(res, "new"), count_of(res, "known")
+            summary["new"] += new
+            say(f"{where}: sent {len(fps)} captured entries ({new} new lines, {known} already known).")
             sid = res.get("submission_id")
-            log_upload(install, f"{where}: sent {len(fps)} entries, the site took {res.get('new', 0)} new lines "
-                                f"({res.get('known', 0)} already known)"
+            log_upload(install, f"{where}: sent {len(fps)} entries, the site took {new} new lines "
+                                f"({known} already known)"
                                 + (f"  {base.rstrip('/')}/s/{sid}" if sid else ""))
     save_sent(install, sent)
 
