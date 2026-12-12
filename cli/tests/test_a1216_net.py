@@ -9,7 +9,6 @@ from speakstone_worker import enroll, identity, net, paths, stats
 
 
 def test_api_base_rules():
-    d = paths.DEFAULT_API_BASE if hasattr(paths, "DEFAULT_API_BASE") else None
     from speakstone_worker import DEFAULT_API_BASE as D
     assert paths.api_base({}) == D
     assert paths.api_base({"SPEAKSTONE_API_BASE": "https://example.org/"}) == "https://example.org"

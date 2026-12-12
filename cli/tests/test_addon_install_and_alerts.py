@@ -3,7 +3,6 @@ import io
 import os
 import shutil
 import zipfile
-from pathlib import Path
 
 import pytest
 from rich.console import Console
@@ -198,7 +197,6 @@ def test_maybe_update_alerts_once_per_fingerprint(tmp_path):
     install = tmp_path / "app"
     install.mkdir()
     st = settings.Settings(install / "cli.json")
-    gh = FakeGitHub(tmp_path, {"SpeakStone_Main": "6.1.3", "SpeakStone_Pack_Legion": "6.1.3"})
     alerts_seen = []
 
     # Monkeypatch check_and_update defaults via a thin wrapper? No, maybe_update checks `runner is check_and_update`,

@@ -835,10 +835,12 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
         gentry.update(info)
         merged_games[gname] = gentry
     merged["games"] = merged_games
-    try:
-        addons.save_state(install, merged)
-    except OSError:
-        pass
+    with addons.exclusive(install) as held:                 # a running check saves its own, newer state
+        if held:
+            try:
+                addons.save_state(install, merged)
+            except OSError:
+                pass
 
     note = ""
     while True:
@@ -978,10 +980,12 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
                 ge.update(info)
                 pg[gn] = ge
             prev_s["games"] = pg
-            try:
-                addons.save_state(install, prev_s)
-            except OSError:
-                pass
+            with addons.exclusive(install) as held:
+                if held:
+                    try:
+                        addons.save_state(install, prev_s)
+                    except OSError:
+                        pass
             note = "Refreshed from GitHub." if from_github else "Could not reach GitHub; showing built-in list."
         elif k == "u":
             update_addons_now(console, install, st, runner=updater, wait=ask)

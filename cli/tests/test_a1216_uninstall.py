@@ -1,5 +1,4 @@
 """Fix 6: removing the service really ends the background program, and says so honestly. Nothing here runs schtasks."""
-from pathlib import Path
 
 from speakstone_worker import cli, control as control_mod, service
 

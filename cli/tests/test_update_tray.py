@@ -923,8 +923,6 @@ def run_bg(tmp_path, tick_fn, st=None):
 
 
 def test_exit_logged_for_quit_from_the_tray(tmp_path, monkeypatch):
-    holder = {}
-
     def tick(runner, st, gate=None, control=None):
         control.request_quit()
     bg_env(tmp_path, monkeypatch, tick)

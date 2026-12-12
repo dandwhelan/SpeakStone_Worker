@@ -78,7 +78,7 @@ def test_parser_reads_a_big_file_quickly():
     d = wowtext.parse_saved_variables(text)
     assert time.perf_counter() - t < 3.0                 # was ~10x slower one character at a time
     q = d["SpeakStone_MainDB"]["harvest"]["quests"]
-    assert len(q) == 3000 and q[7]["description"]["text"].endswith('\xe2\x80\x94 "q"\n')
+    assert len(q) == 3000 and q[7]["description"]["text"].endswith('\u2014 "q"\n')   # \ddd are UTF-8 bytes
 
 
 def test_harvest_is_parsed_once_per_file_version(tmp_path, monkeypatch):

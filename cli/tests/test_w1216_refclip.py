@@ -1,7 +1,5 @@
 """A reference clip is converted for at most REF_MAX_SECONDS (2026-11-14 review): the length limit is an output option."""
 import importlib.util
-import subprocess
-import sys
 import types
 from pathlib import Path
 

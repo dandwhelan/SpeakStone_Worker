@@ -1,5 +1,4 @@
 """1.2.7: a window left open while the service updated itself follows the installed version."""
-import os
 
 from speakstone_worker import APP_NAME, __version__, cli, update
 

@@ -1,5 +1,4 @@
 """Fix 2: one restart gate per worker; exit 7 latches; exit 6 waits a minute."""
-from pathlib import Path
 
 from speakstone_worker import cli, control as control_mod
 from speakstone_worker.runner import WorkerGroup

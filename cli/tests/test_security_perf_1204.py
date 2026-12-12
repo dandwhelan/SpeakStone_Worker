@@ -43,31 +43,27 @@ def test_the_site_host_itself_is_not_resolved(monkeypatch):
     assert nw.check_url("https://site.example.com/api/worker/claim")
 
 
-# ---- uv is only used when it matches its published checksum
-def _uv_env(tmp_path, sha_text):
+# ---- uv is only used when it matches its pinned checksum
+def _uv_env(tmp_path, monkeypatch, good):
     def download(url, dest, cb):
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if url.endswith(".sha256"):
-            dest.write_text(sha_text(dest.parent), encoding="utf-8")
-            return
         with zipfile.ZipFile(dest, "w") as z:
             z.writestr("uv.exe", "x" * 1000)
+        monkeypatch.setitem(setup.PINNED_SHA256, url, hashlib.sha256(dest.read_bytes()).hexdigest() if good else "0" * 64)
     return setup.Env(tmp_path / "inst", tmp_path / "res", download=download, run=None, enroll=None,
                      gpu_total_mib=lambda: 0, progress=lambda *a: None, is_win=True)
 
 
-def test_uv_with_matching_checksum_is_installed(tmp_path):
-    name = setup.UV_URLS["win"].rsplit("/", 1)[1]
-    env = _uv_env(tmp_path, lambda d: hashlib.sha256((d / "uv.zip").read_bytes()).hexdigest() + "  " + name + "\n")
+def test_uv_with_matching_checksum_is_installed(tmp_path, monkeypatch):
+    env = _uv_env(tmp_path, monkeypatch, good=True)
     env.tools.mkdir(parents=True)
     setup.step_uv(env)
     assert env.uv.exists()
 
 
-def test_uv_with_wrong_checksum_is_refused_and_removed(tmp_path):
-    name = setup.UV_URLS["win"].rsplit("/", 1)[1]
-    env = _uv_env(tmp_path, lambda d: "0" * 64 + "  " + name + "\n")
+def test_uv_with_wrong_checksum_is_refused_and_removed(tmp_path, monkeypatch):
+    env = _uv_env(tmp_path, monkeypatch, good=False)
     env.tools.mkdir(parents=True)
     with pytest.raises(setup.SetupError, match="checksum"):
         setup.step_uv(env)

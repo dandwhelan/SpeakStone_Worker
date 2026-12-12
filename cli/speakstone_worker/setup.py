@@ -24,14 +24,30 @@ from pathlib import Path
 
 INDEX_TTS_COMMIT = "830f6f8"
 MIN_VRAM_MIB = 7900                      # 8 GB cards report 8192 MiB; 7900 leaves room for reserved memory
+# uv and ffmpeg are pinned (2026-12-12 review). Until 1.2.38 both were "latest": every new install could get a different
+# build, and BtbN replaces its "latest" ffmpeg every day, so an archive fetched just before a rebuild failed its checksum
+# (which was read from the rebuilt release a moment later). The sha256 of each file is written here, not read from
+# the release, so a file replaced on GitHub is refused too. To move to a newer build, change the version and both
+# hashes together (each release publishes them: uv's `<asset>.sha256`, BtbN's `checksums.sha256`).
+UV_VERSION = "0.13.14"
 UV_URLS = {
-    "win": "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip",
-    "linux": "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz",
+    "win": f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-x86_64-pc-windows-msvc.zip",
+    "linux": f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz",
 }
 INDEX_TTS_URL = f"https://github.com/index-tts/index-tts/archive/{INDEX_TTS_COMMIT}.zip"
+# The last build of a month: BtbN keeps those for two years (a daily one for two weeks). Master, as before the pin.
+FFMPEG_BUILD = "autobuild-2026-11-30-12-45"
 FFMPEG_URLS = {
-    "win": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-    "linux": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+    "win": f"https://github.com/BtbN/FFmpeg-Builds/releases/download/{FFMPEG_BUILD}/"
+           "ffmpeg-N-129410-g7deb6639f9-win64-gpl.zip",
+    "linux": f"https://github.com/BtbN/FFmpeg-Builds/releases/download/{FFMPEG_BUILD}/"
+             "ffmpeg-N-129410-g7deb6639f9-linux64-gpl.tar.xz",
+}
+PINNED_SHA256 = {                        # download link -> the sha256 its file must have
+    UV_URLS["win"]: "6590eab7ee7abf178b34ac8213e3b9ecff61c79c04a4f84cc381481cd0269113",
+    UV_URLS["linux"]: "7102a7a85acbd33cd847451ead0b1e955ce28029e17ddb6bcc2bbc35f8fa2595",
+    FFMPEG_URLS["win"]: "18fbb8bf7aea6afd9defd850778e71f5944131b7cab49f5e32931fe8826a3822",
+    FFMPEG_URLS["linux"]: "d6f0959892078e58b7e1c7f90c00a8385c69bbcbfbce7a26f53892523ab972d7",
 }
 TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
 # The owner hit this: an unpinned `--reinstall torch` pulled 2.11, which the voice engine does not work with.
@@ -457,19 +473,7 @@ def step_uv(env):
     z = env.tools / ("uv.zip" if env.is_win else "uv.tar.gz")
     url = UV_URLS[_plat(env)]
     env.download(url, z, lambda f, g=0, t=0: env.progress("uv", f, ""))
-    # uv publishes `<asset>.sha256` beside every asset; a download that does not match it is never run.
-    sums = env.tools / "uv.sha256"
-    try:
-        env.download(url + ".sha256", sums, lambda f, g=0, t=0: None)
-        want = _checksum_for(sums.read_text(encoding="utf-8", errors="replace"), url.rsplit("/", 1)[1])
-    except (OSError, SetupError, urllib.error.URLError) as e:
-        z.unlink(missing_ok=True)
-        raise SetupError(f"the installer tool could not be checked (its checksum was not available: {e})") from None
-    finally:
-        sums.unlink(missing_ok=True)
-    if want is None or _file_sha256(z) != want:
-        z.unlink(missing_ok=True)
-        raise SetupError("the installer tool download did not match its checksum and was removed; start setup again")
+    _check_pinned(z, url, "the installer tool")         # a download that does not match its pinned sha256 never runs
     _extract(z, env.tools / "uv_x")
     found = next((p for p in (env.tools / "uv_x").rglob("uv" + env._exe) if p.is_file()), None)
     if not found:
@@ -645,13 +649,12 @@ def step_extras(env):
     _run(env, "extras", [env.py, "-c", extras_code()], extra_env=HF_FAST_ENV)
 
 
-def _checksum_for(text, filename):
-    """The sha256 listed for `filename` in a `<hex>  <name>` checksum file, or None."""
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[-1].lstrip("*") == filename and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
-            return parts[0].lower()
-    return None
+def _check_pinned(path, url, what):
+    """Delete `path` and raise SetupError unless it has the sha256 PINNED_SHA256 lists for `url`."""
+    want = PINNED_SHA256.get(url)
+    if want is None or _file_sha256(path) != want:
+        Path(path).unlink(missing_ok=True)
+        raise SetupError(f"{what} download did not match its checksum and was removed; start setup again")
 
 
 def _file_sha256(path):
@@ -663,7 +666,7 @@ def _file_sha256(path):
 
 
 def step_ffmpeg(env):
-    """Download the audio tools and prove them: the archive must match the checksum the same release publishes, and the
+    """Download the audio tools and prove them: the archive must match its pinned sha256 (PINNED_SHA256), and the
     program must start and say it is ffmpeg. A file that merely downloaded is not an install."""
     exe = "ffmpeg" + env._exe
     if _big_enough([env.ffmpeg_dir / exe], MIN_TOOL_BYTES):       # a tiny placeholder is replaced, not trusted
@@ -672,19 +675,8 @@ def step_ffmpeg(env):
         return
     url = FFMPEG_URLS[_plat(env)]
     z = env.install / ("ffmpeg.zip" if env.is_win else "ffmpeg.tar.xz")
-    sums = env.install / "ffmpeg.checksums.sha256"
     env.download(url, z, lambda f, g=0, t=0: env.progress("ffmpeg", f, ""))
-    try:
-        env.download(url.rsplit("/", 1)[0] + "/checksums.sha256", sums, lambda f, g=0, t=0: None)
-        want = _checksum_for(sums.read_text(encoding="utf-8", errors="replace"), url.rsplit("/", 1)[1])
-    except (OSError, SetupError, urllib.error.URLError) as e:
-        z.unlink(missing_ok=True)
-        raise SetupError(f"the audio tools could not be checked (the checksum list was not available: {e})") from None
-    finally:
-        sums.unlink(missing_ok=True)
-    if want is None or _file_sha256(z) != want:
-        z.unlink(missing_ok=True)
-        raise SetupError("the audio tools download did not match its checksum and was removed; start setup again")
+    _check_pinned(z, url, "the audio tools")
     _extract(z, env.install / "_ff")
     found = next((p for p in (env.install / "_ff").rglob(exe) if p.is_file()), None)
     if not found:
