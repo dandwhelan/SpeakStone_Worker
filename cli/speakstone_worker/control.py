@@ -40,6 +40,7 @@ class Control:
     def toggle_pause(self):
         with self.lock:
             self.paused = not self.paused
+            self.paused_until = None         # a toggle is an untimed pause; an old timed end must not cut it short
             return self.paused
 
     def request_quit(self):

@@ -145,10 +145,15 @@ class _Adopted:
 def kill_pid_tree(pid):
     try:
         if sys.platform == "win32":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000,
+                           timeout=30)
         else:
-            os.killpg(os.getpgid(pid), 9)
-    except (OSError, ValueError):
+            pgid = os.getpgid(pid)
+            if pgid == os.getpgrp():        # not in a group of its own: never end this app's own group with it
+                os.kill(pid, 9)
+            else:
+                os.killpg(pgid, 9)
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
 
 
@@ -251,12 +256,18 @@ class WorkerRunner:
             kw["creationflags"] = 0x08000000        # CREATE_NO_WINDOW
         else:
             kw["start_new_session"] = True          # own process group, so the whole tree can end with killpg
-            if self.nice:
-                kw["preexec_fn"] = lambda: os.nice(10)
         self.proc = self.popen(self.command(), env=self.environment(), cwd=str(self.install),
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
         self.stop_asked_at = 0.0
         pid = getattr(self.proc, "pid", None)
+        if self.nice and pid and sys.platform != "win32":
+            # Lowered from here, not with preexec_fn: that runs Python code between fork and exec, which can deadlock
+            # the child in a program with other threads (the tray, the WoW-text loop). The worker's engine and ffmpeg
+            # start much later and inherit the lower priority.
+            try:
+                os.setpriority(os.PRIO_PROCESS, pid, 10)
+            except (OSError, AttributeError):
+                pass
         if sys.platform == "win32" and pid:
             try:
                 if not _KEEP_JOB:
@@ -447,7 +458,7 @@ class WorkerGroup:
         for r in self.runners:
             r.clear_stop()
             r._drop_pid_file()
-        time.sleep(2)
+        sleep(2)
 
     def shutdown_fast(self, wait=4.0, sleep=time.sleep):
         for r in self.runners:

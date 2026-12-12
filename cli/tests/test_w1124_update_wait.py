@@ -1,6 +1,5 @@
 """Menu update on Windows: the old window says the new one is coming and stays until it is drawing (owner 2026-11-24:
 an empty new window with no word in the old one)."""
-from pathlib import Path
 
 from speakstone_worker import update
 

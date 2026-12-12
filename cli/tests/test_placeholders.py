@@ -24,7 +24,8 @@ def test_real_looking_files_pass(tmp_path):
         assert setup.artifact_ok(tmp_path, step), step
 
 
-def test_one_byte_programs_are_rejected(tmp_path):
+def test_one_byte_programs_are_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)     # a system ffmpeg on PATH would count as installed
     fill(tmp_path, tool_bytes=1)
     assert not setup.artifact_ok(tmp_path, "uv") and not setup.artifact_ok(tmp_path, "ffmpeg")
     fill(tmp_path, tool_bytes=setup.MIN_TOOL_BYTES - 1)
@@ -45,8 +46,9 @@ def test_placeholder_worker_files_are_rejected(tmp_path):
     assert not setup.artifact_ok(tmp_path, "worker_files")                           # missing
 
 
-def test_a_finished_looking_install_of_placeholders_is_not_set_up(tmp_path):
+def test_a_finished_looking_install_of_placeholders_is_not_set_up(tmp_path, monkeypatch):
     """The folder found on a real PC: setup_state says done, every file is 1 byte, the config is {}."""
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)     # a system ffmpeg on PATH would count as installed
     fill(tmp_path, tool_bytes=1, worker="x")
     (tmp_path / "worker_config.json").write_text("{}")
     (tmp_path / "setup_state.json").write_text('{"done": ' + str(list(setup.STEPS)).replace("'", '"') + "}")

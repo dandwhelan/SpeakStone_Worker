@@ -109,18 +109,27 @@ def systemctl(*a):
     return ["systemctl", "--user", *a]
 
 
+CMD_TIMEOUT = 60      # schtasks / systemctl answer in a second or two; never let one hold the menu or the service
+
+
+def _call(runner, cmd):
+    # errors="replace": schtasks prints in the console's code page (cp850 on a German or French PC), which is not the
+    # code page Python decodes with, and an undecodable byte raised UnicodeDecodeError out of here.
+    return runner(cmd, capture_output=True, text=True, errors="replace", timeout=CMD_TIMEOUT)
+
+
 def _ok(runner, cmd):
     try:
-        return runner(cmd, capture_output=True, text=True).returncode == 0
-    except OSError:
+        return _call(runner, cmd).returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
 def _run_text(runner, cmd):
     """-> (worked, what the command printed). Never raises."""
     try:
-        r = runner(cmd, capture_output=True, text=True)
-    except OSError as e:
+        r = _call(runner, cmd)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
         return False, str(e)
     return r.returncode == 0, f"{getattr(r, 'stdout', '') or ''}\n{getattr(r, 'stderr', '') or ''}"
 

@@ -1,6 +1,5 @@
 import io
 import json
-import logging
 import os
 import sys
 import threading
@@ -117,19 +116,12 @@ def make_env(tmp_path, calls, logs, fail_at=None, gpu=8192):
         import zipfile
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if url.endswith("/checksums.sha256"):             # the release's checksum list: the real hash of the archive
-            import hashlib
-            arc = next(p for p in dest.parent.glob("ffmpeg.*") if p.suffix in (".zip", ".xz"))
-            dest.write_text(hashlib.sha256(arc.read_bytes()).hexdigest() + "  " + setup.FFMPEG_URLS["win"].rsplit("/", 1)[1] + "\n")
-            return
-        if url.endswith(".sha256"):                       # uv's `<asset>.sha256`: the real hash of the archive
-            import hashlib
-            arc = next(p for p in dest.parent.glob("uv.*") if p.suffix in (".zip", ".gz"))
-            dest.write_text(hashlib.sha256(arc.read_bytes()).hexdigest() + "  " + url.rsplit("/", 1)[1][:-7] + "\n")
-            return
         with zipfile.ZipFile(dest, "w") as z:
             z.writestr("uv.exe" if "uv" in url else ("it/pyproject.toml" if "index-tts" in url else "bin/ffmpeg.exe"),
                        "x" * 200_000)
+        if url in setup.PINNED_SHA256:                    # a fake file: pin its own hash (the autouse fixture undoes it)
+            import hashlib
+            setup.PINNED_SHA256[url] = hashlib.sha256(dest.read_bytes()).hexdigest()
 
     def do_enroll():
         return {"key": KEY, "label": "Brave Otter", "worker_id": "w1", "tier": "new"}
@@ -138,6 +130,12 @@ def make_env(tmp_path, calls, logs, fail_at=None, gpu=8192):
                      progress=lambda s, f, m: logs.append((s, m)), is_win=True,
                      probe=lambda cmd, timeout: (0, "ffmpeg version test\n"),
                      base_env={"USERPROFILE": str(tmp_path / "nohome"), "HOME": str(tmp_path / "nohome")})
+
+
+@pytest.fixture(autouse=True)
+def own_pins(monkeypatch):
+    """make_env's fake downloads pin their own hashes; each test gets a fresh copy of the real pins."""
+    monkeypatch.setattr(setup, "PINNED_SHA256", dict(setup.PINNED_SHA256))
 
 
 @pytest.fixture(autouse=True)
@@ -791,7 +789,6 @@ def test_enroll_second_uses_same_name_own_key_config_and_work_dir(tmp_path):
         names.append(machine_name)
         return {"key": KEY, "label": "Calm Heron", "worker_id": "w2", "tier": "public"}
     env.enroll = enr
-    orig = env.run
 
     def run(cmd, e, cwd, on_line):
         c = [str(x) for x in cmd]
@@ -1223,7 +1220,6 @@ class FakeRunner:
 
 def _tick(runner, gate):
     from speakstone_worker import cli
-    from speakstone_worker.settings import Settings
     st = {"idle_minutes": 1, "pause_from": "00:00", "pause_to": "00:00", "block_fullscreen": False,
           "block_on_battery": False}
     rd = {"idle_seconds": lambda: 9999, "fullscreen": lambda: False, "battery": lambda: False}

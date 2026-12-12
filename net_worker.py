@@ -46,7 +46,7 @@ from pathlib import Path
 
 # ----------------------------------------------------------------------------------------------- constants
 PROTOCOL = 1
-WORKER_VERSION = "1.2.38"
+WORKER_VERSION = "1.2.39"
 RECIPE = "idx2-v1"
 ENGINE = "indextts2"
 DEFAULT_API_BASE = "https://speakstone.beanw.co.uk"
@@ -2182,11 +2182,12 @@ class Worker:
         t0 = time.time()
         try:
             r = subprocess.run([self.cfg.python, script, "--shrink-model", str(mdir)], env=self.synth_env(),
-                               capture_output=True, text=True, timeout=self.SHRINK_TIMEOUT)
+                               capture_output=True, text=True, errors="replace", timeout=self.SHRINK_TIMEOUT)
             ok, why = r.returncode == 0, (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
-        except (OSError, subprocess.SubprocessError) as e:
-            ok, why = False, [describe_exc(e)]
-        skipped = ok and "another worker is converting" in (r.stdout or "")
+            out = r.stdout or ""
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            ok, why, out = False, [describe_exc(e)], ""
+        skipped = ok and "another worker is converting" in out
         self.log.event("model", None, state="shrink_skipped" if skipped else ("shrunk" if ok else "shrink_failed"),
                        seconds=round(time.time() - t0, 1), **({} if ok else {"error": why[0][:160]}))
         self.wait_for_conversion(mdir)

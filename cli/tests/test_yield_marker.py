@@ -90,7 +90,7 @@ def test_a_job_waits_for_the_lock_to_stay_free(tmp_path, monkeypatch):
 
 
 def test_a_lock_never_seen_held_costs_no_wait(tmp_path, monkeypatch):
-    nw = load_worker()
+    load_worker()
     from test_net_worker_core import make_worker
     w, _ = make_worker(tmp_path, monkeypatch)
     w.cfg.need_free_mib = 0

@@ -23,14 +23,13 @@ came before it.
 import base64
 import hashlib
 import json
-import os
+import math
 import struct
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__
+from . import __version__, sentlog
 from .net import open_url
 
 MAGIC = 0x48544658                   # "XFTH" read little-endian
@@ -157,18 +156,24 @@ def _state_path(install):
 
 
 def load_sent(install):
+    return sentlog.load(_state_path(install))
+
+
+def save_sent(install, sent, prune=False):
+    sentlog.save(_state_path(install), sent, prune=prune)
+
+
+def count_of(counts, name):
+    """A count from the site's answer as a whole number, 0 when missing or not a number. Never raises: the rows are
+    already marked sent when it is read, so an odd figure must not stop the rest of the run."""
+    v = counts.get(name) if isinstance(counts, dict) else None
+    if isinstance(v, bool):
+        return 0
     try:
-        d = json.loads(_state_path(install).read_text(encoding="utf-8"))
-        return set(d.get("sent", [])) if isinstance(d, dict) else set()
-    except (OSError, ValueError):
-        return set()
-
-
-def save_sent(install, sent):
-    p = _state_path(install)
-    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"sent": sorted(sent), "last_run": time.time()}), encoding="utf-8")
-    os.replace(tmp, p)
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return int(f) if math.isfinite(f) and f > 0 else 0
 
 
 def post_rows(base, key, payload, opener=open_url, timeout=60):
@@ -200,6 +205,7 @@ def collect_and_send(install, base, key, games, poster=post_rows, say=print, log
     if not caches:
         return summary
     sent = load_sent(install)
+    clean = True                                     # every cache read and walked: only then are old prints dropped
     for game, locale, paths in caches:
         where = f"{game.name} cache ({locale})"
         flavour = FLAVOURS[game.name.lower()]
@@ -211,6 +217,7 @@ def collect_and_send(install, base, key, games, poster=post_rows, say=print, log
                 # A .tmp the game is writing may not parse yet; the next look will find it whole or folded in.
                 if path.name == "DBCache.bin":
                     summary["errors"].append(f"{where}: could not read it ({e})")
+                    clean = False
         if not parsed:
             continue
         summary["caches"] += 1
@@ -233,12 +240,12 @@ def collect_and_send(install, base, key, games, poster=post_rows, say=print, log
                     say(f"{where}: {res}")
                     if log:
                         log(f"{where}: NOT SENT, cached lines kept for next time ({res})")
-                    failed = True
+                    failed, clean = True, False
                     break
                 sent.update(fp for _, fp in chunk)
                 save_sent(install, sent)
                 summary["sent"] += len(chunk)
-                summary["new"] += int(res.get("new", 0) or 0)
+                summary["new"] += count_of(res, "new")
                 count += len(chunk)
             if failed:
                 break
@@ -246,4 +253,11 @@ def collect_and_send(install, base, key, games, poster=post_rows, say=print, log
             say(f"{where}: sent {count} cached game lines.")
             if log:
                 log(f"{where}: sent {count} cached game lines")
+    if clean:
+        sent.prune()                                 # rows not seen in any cache for sentlog.KEEP_DAYS
+    if sent.changed:                                 # new days seen or prints dropped: at most one write a day
+        try:
+            save_sent(install, sent)
+        except OSError:
+            pass
     return summary

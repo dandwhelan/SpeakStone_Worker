@@ -769,7 +769,7 @@ def _confirm_and_install(console, install, game, chosen, previewer=addons.previe
                   f"Space needed (with staging): [bold]{addons.format_bytes(pv['needed_bytes'])}[/]   "
                   f"Free on drive: [{'green' if pv['enough_space'] else 'red'}]{free_txt}[/]")
     if not pv["enough_space"]:
-        console.print(f"  [red]Warning: free disk space looks too low for this install.[/]")
+        console.print("  [red]Warning: free disk space looks too low for this install.[/]")
     console.show_cursor(True)
     prompt = "Proceed with install? [Y/n]: " if pv["enough_space"] else "Free space is low. Proceed anyway? [y/N]: "
     try:
@@ -835,10 +835,12 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
         gentry.update(info)
         merged_games[gname] = gentry
     merged["games"] = merged_games
-    try:
-        addons.save_state(install, merged)
-    except OSError:
-        pass
+    with addons.exclusive(install) as held:                 # a running check saves its own, newer state
+        if held:
+            try:
+                addons.save_state(install, merged)
+            except OSError:
+                pass
 
     note = ""
     while True:
@@ -869,7 +871,7 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
 
         if base_name not in inst_names and base_name not in ign:
             console.print(f"  [{board.AMBER}]! {escape(addons.friendly_name(base_name))} is not installed in {escape(nice_game)}.[/]")
-            console.print(f"    [dim]Install it with [I] -> base, or pick a preset with [P].[/]\n")
+            console.print("    [dim]Install it with [I] -> base, or pick a preset with [P].[/]\n")
 
         if health_issues:
             console.print(f"  [red]Health issues ({len(health_issues)}) - press [H] to repair:[/]")
@@ -978,10 +980,13 @@ def manage_addons_menu(console, install, st, find_games=None, catalog_fetcher=ad
                 ge.update(info)
                 pg[gn] = ge
             prev_s["games"] = pg
-            try:
-                addons.save_state(install, prev_s)
-            except OSError:
-                pass
+            with addons.exclusive(install, wait=addons.MENU_WAIT,
+                                  on_wait=lambda text: console.print(escape(text))) as held:
+                if held:
+                    try:
+                        addons.save_state(install, prev_s)
+                    except OSError:
+                        pass
             note = "Refreshed from GitHub." if from_github else "Could not reach GitHub; showing built-in list."
         elif k == "u":
             update_addons_now(console, install, st, runner=updater, wait=ask)

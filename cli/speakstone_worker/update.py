@@ -28,6 +28,7 @@ RELEASE_URL = "https://api.github.com/repos/dandwhelan/SpeakStone_Worker/release
 ALLOWED_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
 ASSETS = {"win32": "SpeakStoneWorker-windows.exe", "linux": "SpeakStoneWorker-linux"}
 MIN_BYTES = 5_000_000                       # the real program is far larger; anything smaller is not it
+MAX_BYTES = 500_000_000                     # ... and far smaller than this: a download past it is stopped, not saved
 CHECK_TIMEOUT = 8
 DOWNLOAD_TIMEOUT = 120
 CHECK_EVERY = 6 * 3600
@@ -35,7 +36,7 @@ RETRY_AFTER_FAILURE = (120, 300, 900, 3600)   # seconds before the next look aft
 SWITCHED_OFF = "updates are switched off (SSW_NO_UPDATE)"
 RESET_ENV = "PYINSTALLER_RESET_ENVIRONMENT"  # a one-file program starting itself must unpack afresh, not reuse ours
 
-Release = namedtuple("Release", "version asset_url sha_url")
+Release = namedtuple("Release", "version asset_url sha_url size", defaults=(None,))     # size: bytes GitHub lists
 
 
 class UpdateError(Exception):
@@ -90,7 +91,12 @@ def pick_release(data, platform=None):
     for u in (asset_url, sha_url):
         if not url_allowed(u):
             raise UpdateError("the release links point somewhere other than GitHub")
-    return Release(version, asset_url, sha_url)
+    size = next((a.get("size") for a in data.get("assets") or [] if isinstance(a, dict) and a.get("name") == name), None)
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        size = None
+    elif size > MAX_BYTES:
+        raise UpdateError(f"release {version}'s file is far too big to be this program")
+    return Release(version, asset_url, sha_url, size)
 
 
 class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
@@ -117,11 +123,20 @@ def http_get(url, timeout=CHECK_TIMEOUT, max_bytes=2_000_000):
         return r.read(max_bytes)
 
 
-def http_download(url, dest, timeout=DOWNLOAD_TIMEOUT):
+def http_download(url, dest, timeout=DOWNLOAD_TIMEOUT, max_bytes=MAX_BYTES):
+    """Save `url` to `dest`. Stops with UpdateError past max_bytes, so a wrong or endless answer cannot fill the disk."""
     if not url_allowed(url):
         raise UpdateError("download link is not on GitHub")
+    got = 0
     with _opener().open(_request(url), timeout=timeout) as r, open(dest, "wb") as f:
-        shutil.copyfileobj(r, f, 1 << 20)
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            got += len(chunk)
+            if got > max_bytes:
+                raise UpdateError("the download is far bigger than this program")
+            f.write(chunk)
 
 
 def check(current=__version__, env=None, platform=None, get=http_get):
@@ -237,6 +252,8 @@ def fetch_verified(release, exe, get=http_get, download=http_download, run=self_
         download(release.asset_url, str(new))
         if not new.exists() or new.stat().st_size < min_bytes:
             raise UpdateError("the downloaded file is too small")
+        if release.size is not None and new.stat().st_size != release.size:
+            raise UpdateError("the downloaded file is not the size GitHub lists")
         make_runnable(new)
         if sha256_of(new) != want:
             raise UpdateError("the downloaded file does not match its fingerprint")

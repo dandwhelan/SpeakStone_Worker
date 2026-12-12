@@ -49,6 +49,8 @@ def test_the_engine_script_holds_a_silent_clip():
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
 def test_a_silent_file_is_marked_silent_with_no_figure(tmp_path):
+    for engine_package in ("soundfile", "torch"):     # runpod_worker needs the engine's packages, not the app's
+        pytest.importorskip(engine_package)
     import runpod_worker as rw
     wav = tmp_path / "s.wav"
     subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",

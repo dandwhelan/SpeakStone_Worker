@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__, dbcache
+from . import __version__, dbcache, sentlog
 from .net import open_url
 
 # add-on saved-variables file -> (its global, the site's name for the game)
@@ -289,26 +289,40 @@ def parse_saved_variables(text):
         plain = _PLAIN[q]
         pos += 1
         buf = []
+        raw = bytearray()       # \ddd escapes in a row: Lua strings are bytes, so "\195\169" is one character, é
+
+        def flush():
+            if raw:
+                buf.append(raw.decode("utf-8", errors="replace"))
+                raw.clear()
         # Whole runs of plain text at a time: a saved-variables file is mostly long strings, and one character per
         # step made a few-MB file take seconds. A \ddd escape is matched in place (slicing text[pos:] for it copied the
         # rest of the file each time).
         while pos < n:
             m = plain.match(text, pos)
             if m:
+                flush()
                 buf.append(m.group(0))
                 pos = m.end()
                 continue
             c = text[pos]
             if c == q:
                 pos += 1
+                flush()
                 return "".join(buf)
             pos += 1                                  # a backslash
             e = text[pos] if pos < n else ""
             m = _DEC_ESC.match(text, pos)
             if m:
-                buf.append(chr(min(int(m.group(0)), 0x10FFFF)))
+                v = int(m.group(0))
+                if v <= 255:
+                    raw.append(v)
+                else:                                 # not valid Lua; kept as that character, as before
+                    flush()
+                    buf.append(chr(v))
                 pos = m.end()
                 continue
+            flush()
             buf.append(_ESC.get(e, e))
             pos += 1
         err("unterminated string")
@@ -335,8 +349,9 @@ def parse_saved_variables(text):
             s = m.group(0)
             if s.lower().startswith(("0x", "-0x")):
                 return int(s, 16)
-            f = float(s)
-            return int(f) if f.is_integer() and not re.search(r"[.eE]", s) else f
+            if not re.search(r"[.eE]", s):
+                return int(s)                     # exact: float() loses digits past 2^53
+            return float(s)
         err(f"unexpected {c!r}")
 
     def table(depth):
@@ -684,18 +699,11 @@ def _state_path(install):
 
 
 def load_sent(install):
-    try:
-        d = json.loads(_state_path(install).read_text(encoding="utf-8"))
-        return set(d.get("sent", [])) if isinstance(d, dict) else set()
-    except (OSError, ValueError):
-        return set()
+    return sentlog.load(_state_path(install))
 
 
-def save_sent(install, sent, last=None):
-    p = _state_path(install)
-    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"sent": sorted(sent), "last_run": last or time.time()}), encoding="utf-8")
-    os.replace(tmp, p)
+def save_sent(install, sent, last=None, prune=False):
+    sentlog.save(_state_path(install), sent, last=last, prune=prune)
 
 
 def last_run(install):
@@ -703,6 +711,9 @@ def last_run(install):
         return float(json.loads(_state_path(install).read_text(encoding="utf-8")).get("last_run", 0))
     except (OSError, ValueError, AttributeError, TypeError):
         return 0.0
+
+
+count_of = dbcache.count_of        # the site's counts as whole numbers; never raises
 
 
 def post_export(base, key, source, opener=open_url, timeout=60):
@@ -790,11 +801,13 @@ def collect_and_send(install, base, key, wow_folder="", poster=post_export, root
         except OSError:
             pass
         return summary
+    clean = True                                      # every file read: only then are unseen fingerprints dropped
     for path, glob_name, flavour, game in files:
         try:
             harvest = read_harvest(path, glob_name)
         except (OSError, LuaError) as e:
             summary["errors"].append(f"{path.name}: could not read it ({e})")
+            clean = False
             continue
         if not isinstance(harvest, dict):
             continue
@@ -816,20 +829,20 @@ def collect_and_send(install, base, key, wow_folder="", poster=post_export, root
             save_sent(install, sent)               # after every upload, so a later failure does not resend this one
             summary["uploads"] += 1
             summary["entries"] += len(fps)
-            summary["new"] += int(res.get("new", 0) or 0)
-            say(f"{where}: sent {len(fps)} captured entries "
-                f"({res.get('new', 0)} new lines, {res.get('known', 0)} already known).")
+            new, known = count_of(res, "new"), count_of(res, "known")
+            summary["new"] += new
+            say(f"{where}: sent {len(fps)} captured entries ({new} new lines, {known} already known).")
             sid = res.get("submission_id")
-            log_upload(install, f"{where}: sent {len(fps)} entries, the site took {res.get('new', 0)} new lines "
-                                f"({res.get('known', 0)} already known)"
+            log_upload(install, f"{where}: sent {len(fps)} entries, the site took {new} new lines "
+                                f"({known} already known)"
                                 + (f"  {base.rstrip('/')}/s/{sid}" if sid else ""))
-    save_sent(install, sent)
 
     # Clear what the site confirmed: one receipt per add-on folder, covering every account's store in that game.
     by_addon = {}
     for game, flavour, harvest in stores:
         by_addon.setdefault((os.path.normcase(str(game)), flavour), (game, flavour, set()))[2].update(
             confirmed_keys(harvest, flavour, sent))
+    save_sent(install, sent, prune=clean)             # after the receipts' look, which marks confirmed lines seen
     for game, flavour, keys in by_addon.values():
         if write_receipt(game, flavour, keys):
             summary["receipts"] += 1

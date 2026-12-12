@@ -35,6 +35,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 from . import __version__
@@ -488,9 +490,15 @@ def _rmtree(p):
     shutil.rmtree(p, ignore_errors=True)
 
 
+def _stranded(job, name, target):
+    """True when the player's add-on is only in this job's `old/` folder (moved out, never replaced or put back).
+    Such a job folder must be kept: deleting it would delete the add-on."""
+    return (job / "old" / name).is_dir() and not os.path.lexists(target)
+
+
 def recover(install, games, log=lambda s: None):
     """Finish what a cut-short run left: put back an add-on folder that was moved out and never replaced, then clear
-    the staging folders."""
+    the staging folders. A job whose add-on cannot be put back yet (the folder is locked) is kept for the next run."""
     roots = [Path(install) / STAGE_NAME] + [g / GAME_STAGE_NAME for g in games]
     for root in roots:
         try:
@@ -498,16 +506,21 @@ def recover(install, games, log=lambda s: None):
         except OSError:
             continue
         for job in jobs:
+            keep = False
             try:
                 info = json.loads((job / JOB_NAME).read_text(encoding="utf-8"))
                 target, name = Path(info["addons"]) / info["name"], info["name"]
-                old = job / "old" / name
-                if NAME_RE.match(name) and old.is_dir() and not os.path.lexists(target):
-                    os.rename(old, target)
-                    log(f"add-ons: put {name} back after an update was cut short")
+                if NAME_RE.match(name) and _stranded(job, name, target):
+                    try:
+                        os.rename(job / "old" / name, target)
+                        log(f"add-ons: put {name} back after an update was cut short")
+                    except OSError as e:
+                        keep = True
+                        log(f"add-ons: could not put {name} back yet ({type(e).__name__}); trying again next run")
             except (OSError, ValueError, KeyError, TypeError):
                 pass
-            _rmtree(job)
+            if not keep:
+                _rmtree(job)
         if root.name == GAME_STAGE_NAME:
             try:
                 root.rmdir()
@@ -561,7 +574,12 @@ def update_one(install, game, name, folder, release, running=wow_running_in, dow
         swap_in(job / "new" / name, folder, job / "old" / name, lambda: not running(game))
         return release["version"]
     finally:
-        _rmtree(job)
+        if _stranded(job, name, folder):
+            # swap_in moved the add-on out and could neither move the new one in nor put the old one back. Its only
+            # copy is in this job folder: keep the folder (and its job.json) so recover() puts it back next run.
+            log(f"add-ons: {name} is kept in {job} until it can be put back")
+        else:
+            _rmtree(job)
         if root.name == GAME_STAGE_NAME:
             try:
                 root.rmdir()
@@ -1097,6 +1115,116 @@ def install_one(install, game, name, release, running=wow_running_in, download=h
                 pass
 
 
+_RUN_LOCK = threading.Lock()
+_HELD = threading.local()                                   # how deep this thread is inside exclusive()
+LOCK_NAME = "addon_update.lock"
+
+
+def _lock_file(install):
+    """Hold a lock across processes (the service and a menu window may both run an update): an exclusive lock on the
+    first byte of addon_update.lock. -> open file to keep, or None when another process holds it."""
+    p = Path(install) / LOCK_NAME
+    try:
+        fh = open(p, "a+b")
+    except OSError:
+        return None
+    try:
+        fh.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
+def _unlock_file(fh):
+    try:
+        fh.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    fh.close()
+
+
+MENU_WAIT = 30                     # seconds a menu action waits for a running add-on check before giving up
+LOCK_POLL = 0.25
+WAITING = "add-ons: another add-on update is running; waiting for it to finish..."
+
+
+def _acquire(install, wait, on_wait):
+    """-> the lock file, held together with _RUN_LOCK, or None when another run still has it after `wait` seconds.
+    `on_wait(WAITING)` is called once, when the first try finds it busy and there is time to wait."""
+    deadline = time.monotonic() + wait
+    told = False
+    while True:
+        if _RUN_LOCK.acquire(blocking=False):
+            fh = _lock_file(install)
+            if fh is not None:
+                return fh
+            _RUN_LOCK.release()
+        if time.monotonic() >= deadline:
+            return None
+        if not told and on_wait:
+            told = True
+            try:
+                on_wait(WAITING)
+            except Exception:
+                pass
+        time.sleep(LOCK_POLL)
+
+
+@contextmanager
+def exclusive(install, wait=0, on_wait=None):
+    """Hold the add-on lock (other threads of this process and other processes) for one piece of work.
+    Yields True when held, False when another run still has it after `wait` seconds (0: one try, for the background
+    run). Nested use in the same thread is allowed and never waits."""
+    if getattr(_HELD, "depth", 0):
+        _HELD.depth += 1
+        try:
+            yield True
+        finally:
+            _HELD.depth -= 1
+        return
+    fh = _acquire(install, wait, on_wait)
+    if fh is None:
+        yield False
+        return
+    _HELD.depth = 1
+    try:
+        yield True
+    finally:
+        _HELD.depth = 0
+        _unlock_file(fh)
+        _RUN_LOCK.release()
+
+
+BUSY = "another add-on update is still running; try again in a minute"
+
+
+def _locked(busy):
+    """Run an add-on menu action under the add-on lock, waiting up to MENU_WAIT seconds for a running check (its `log`
+    says so). When the check still has it, return `busy()` with BUSY as its problem instead of touching any folder or
+    the state file."""
+    def wrap(fn):
+        @wraps(fn)
+        def inner(install, *a, **kw):
+            with exclusive(install, wait=MENU_WAIT, on_wait=kw.get("log")) as held:
+                if not held:
+                    out = busy()
+                    out["problems"] = [BUSY]
+                    return out
+                return fn(install, *a, **kw)
+        return inner
+    return wrap
+
+
 def _update_state_after_install(install, game_name, installed_names, notes_map=None):
     """Remove newly installed add-ons from saved missing/new lists and store any release notes."""
     if not installed_names and not notes_map:
@@ -1121,6 +1249,7 @@ def _update_state_after_install(install, game_name, installed_names, notes_map=N
         pass
 
 
+@_locked(lambda: {"installed": [], "waiting": [], "installed_base": False, "notes": {}})
 def install_addons(install, game, names, latest=latest_release, installer=install_one,
                    running=wow_running_in, ensure_base=True, releases=None, log=lambda s: None):
     """Install one or more SpeakStone add-ons into `game` (base add-on first; packs wait if base fails).
@@ -1213,6 +1342,7 @@ def uninstall_one(game, name, running=wow_running_in):
     return freed
 
 
+@_locked(lambda: {"removed": [], "freed_bytes": 0})
 def uninstall_addons(install, game, names, st=None, running=wow_running_in, auto_ignore=True, log=lambda s: None):
     """Uninstall one or more SpeakStone add-ons from `game`, optionally adding them to `ignored_addons` so they do
     not immediately re-alert as missing. -> {"removed": [...], "problems": [...], "freed_bytes": int}."""
@@ -1233,6 +1363,7 @@ def uninstall_addons(install, game, names, st=None, running=wow_running_in, auto
     return out
 
 
+@_locked(lambda: {"repaired": [], "waiting": []})
 def repair_addons(install, game, issues, latest=latest_release, installer=install_one,
                   updater=update_one, running=wow_running_in, log=lambda s: None):
     """Repair health issues reported by `check_health(game)` while WoW is closed.
@@ -1274,6 +1405,7 @@ def repair_addons(install, game, issues, latest=latest_release, installer=instal
     return out
 
 
+@_locked(lambda: {"installed": [], "removed": [], "waiting": [], "freed_bytes": 0})
 def replace_retired(install, game, retired_pairs=None, latest=latest_release, installer=install_one,
                     running=wow_running_in, log=lambda s: None):
     """For each retired pack in `game`: install any missing replacement packs first, then remove the retired folder.
@@ -1374,105 +1506,66 @@ def status_lines(install, enabled=True):
     return lines
 
 
-_RUN_LOCK = threading.Lock()
-LOCK_NAME = "addon_update.lock"
-
-
-def _lock_file(install):
-    """Hold a lock across processes (the service and a menu window may both run an update): an exclusive lock on the
-    first byte of addon_update.lock. -> open file to keep, or None when another process holds it."""
-    p = Path(install) / LOCK_NAME
-    try:
-        fh = open(p, "a+b")
-    except OSError:
-        return None
-    try:
-        fh.seek(0)
-        if sys.platform == "win32":
-            import msvcrt
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fh
-    except OSError:
-        fh.close()
-        return None
-
-
-def _unlock_file(fh):
-    try:
-        fh.seek(0)
-        if sys.platform == "win32":
-            import msvcrt
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-    except OSError:
-        pass
-    fh.close()
-
-
 def check_and_update(install, wow_folder="", roots=None, log=lambda s: None,
                      update_installed=True, check_catalog=False, catalog_get=http_json, ignored=None, **kw):
     """One full run, saved to the state file. -> the run's result, or None when another run is in progress."""
+    with exclusive(install) as held:
+        if not held:
+            return None
+        return _check_and_update(install, wow_folder, roots, log, update_installed, check_catalog, catalog_get,
+                                 ignored, **kw)
+
+
+def _check_and_update(install, wow_folder, roots, log, update_installed, check_catalog, catalog_get, ignored, **kw):
     from . import wowtext
-    if not _RUN_LOCK.acquire(blocking=False):
-        return None
-    held = _lock_file(install)
-    if held is None:
-        _RUN_LOCK.release()
-        return None
-    try:
-        games = wowtext.find_games(roots if roots is not None else wowtext.candidate_roots(wow_folder or None))
-        prev = load_state(install)
-        if update_installed:
-            res = run(install, games, log=log, **kw)
-        else:
-            res = {"games": {g.name: {"folder": str(g), "updated": [], "waiting": [], "skipped": [],
-                                      "problems": [], "checked": 0} for g in games},
-                   "updated_base": False, "errors": 0}
-        state = {
-            "last_check": time.time(),
-            "errors": res["errors"],
-            "waiting": sum(len(g["waiting"]) for g in res["games"].values()),
-            "games": res["games"],
-        }
-        if prev.get("seen_catalog"):
-            state["seen_catalog"] = prev["seen_catalog"]
-        if prev.get("last_notified"):
-            state["last_notified"] = prev["last_notified"]
-        if check_catalog:
-            cat, from_gh = catalog_or_fallback(get=catalog_get)
-            det = detect_catalog_changes(games, cat, prev_state=prev, ignored=ignored)
-            state["seen_catalog"] = det["seen_catalog"]
-            state["catalog_live"] = from_gh
-            for gname, info in det["games"].items():
-                g = state["games"].setdefault(gname, {"folder": "", "updated": [], "waiting": [],
-                                                      "skipped": [], "problems": [], "checked": 0})
-                g.update(info)
-        else:
-            # Preserve any previously detected missing/new/retired info when running an update-only pass
-            prev_games = prev.get("games") or {}
-            for gname, g in state["games"].items():
-                pg = prev_games.get(gname) or {}
-                for k in ("missing", "new_addons", "missing_base", "available", "retired"):
-                    if k in pg:
-                        g[k] = pg[k]
-        # Preserve cached release notes across runs (merging any newly updated ones on top)
+    games = wowtext.find_games(roots if roots is not None else wowtext.candidate_roots(wow_folder or None))
+    prev = load_state(install)
+    if update_installed:
+        res = run(install, games, log=log, **kw)
+    else:
+        res = {"games": {g.name: {"folder": str(g), "updated": [], "waiting": [], "skipped": [],
+                                  "problems": [], "checked": 0} for g in games},
+               "updated_base": False, "errors": 0}
+    state = {
+        "last_check": time.time(),
+        "errors": res["errors"],
+        "waiting": sum(len(g["waiting"]) for g in res["games"].values()),
+        "games": res["games"],
+    }
+    if prev.get("seen_catalog"):
+        state["seen_catalog"] = prev["seen_catalog"]
+    if prev.get("last_notified"):
+        state["last_notified"] = prev["last_notified"]
+    if check_catalog:
+        cat, from_gh = catalog_or_fallback(get=catalog_get)
+        det = detect_catalog_changes(games, cat, prev_state=prev, ignored=ignored)
+        state["seen_catalog"] = det["seen_catalog"]
+        state["catalog_live"] = from_gh
+        for gname, info in det["games"].items():
+            g = state["games"].setdefault(gname, {"folder": "", "updated": [], "waiting": [],
+                                                  "skipped": [], "problems": [], "checked": 0})
+            g.update(info)
+    else:
+        # Preserve any previously detected missing/new/retired info when running an update-only pass
         prev_games = prev.get("games") or {}
         for gname, g in state["games"].items():
-            prev_notes = (prev_games.get(gname) or {}).get("notes")
-            if isinstance(prev_notes, dict) and prev_notes:
-                merged_notes = dict(prev_notes)
-                merged_notes.update(g.get("notes") or {})
-                g["notes"] = merged_notes
-        try:
-            save_state(install, state)
-        except OSError:
-            pass
-        return res
-    finally:
-        _unlock_file(held)
-        _RUN_LOCK.release()
+            pg = prev_games.get(gname) or {}
+            for k in ("missing", "new_addons", "missing_base", "available", "retired"):
+                if k in pg:
+                    g[k] = pg[k]
+    # Preserve cached release notes across runs (merging any newly updated ones on top)
+    prev_games = prev.get("games") or {}
+    for gname, g in state["games"].items():
+        prev_notes = (prev_games.get(gname) or {}).get("notes")
+        if isinstance(prev_notes, dict) and prev_notes:
+            merged_notes = dict(prev_notes)
+            merged_notes.update(g.get("notes") or {})
+            g["notes"] = merged_notes
+    try:
+        save_state(install, state)
+    except OSError:
+        pass
+    return res
 
 
 def scan_catalog(install, wow_folder="", roots=None, ignored=None, catalog_get=http_json, log=lambda s: None):
@@ -1502,6 +1595,15 @@ def maybe_update(install, settings, log=lambda s: None, now=None, runner=check_a
         return bool(res["updated_base"])
     if not (upd_on or want_catalog) or not due(load_state(install), now):
         return False
+    with exclusive(install) as held:               # the run, the auto-install and the alert save all write state
+        if not held:
+            return False
+        return _maybe_update(install, settings, log, runner, on_alert, auto_installer,
+                             upd_on, det_missing, det_new, auto_new, want_catalog)
+
+
+def _maybe_update(install, settings, log, runner, on_alert, auto_installer,
+                  upd_on, det_missing, det_new, auto_new, want_catalog):
     res = runner(install, settings["wow_folder"], log=log,
                  update_installed=upd_on, check_catalog=want_catalog,
                  ignored=_get_setting(settings, "ignored_addons", {}))

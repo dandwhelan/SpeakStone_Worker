@@ -25,7 +25,7 @@ def release_json(tag="v1.3.0", names=("SpeakStoneWorker-windows.exe", "SpeakSton
 
 # ------------------------------------------------------------------ version and asset choice
 def test_version_is_shown_and_bumped():
-    assert __version__ == "1.2.38"
+    assert __version__ == "1.2.39"
     assert f"{APP_NAME} {__version__}" in board.menu_screen().plain
     assert cli.window_title() == f"{APP_NAME} {__version__}"
     assert "Update now" in board.menu_screen(False, "1.3.0").plain
@@ -923,8 +923,6 @@ def run_bg(tmp_path, tick_fn, st=None):
 
 
 def test_exit_logged_for_quit_from_the_tray(tmp_path, monkeypatch):
-    holder = {}
-
     def tick(runner, st, gate=None, control=None):
         control.request_quit()
     bg_env(tmp_path, monkeypatch, tick)

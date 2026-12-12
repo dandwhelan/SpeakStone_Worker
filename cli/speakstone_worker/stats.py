@@ -9,7 +9,6 @@ import sys
 import threading
 import time
 import urllib.request  # noqa: F401  (kept: tests patch it)
-from datetime import datetime, timezone
 from pathlib import Path
 
 from .net import open_url

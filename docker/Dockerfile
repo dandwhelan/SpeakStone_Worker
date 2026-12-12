@@ -30,7 +30,7 @@ ENV PYTHONUNBUFFERED=1 \
 # the same layer, so it adds nothing to the image.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl unzip build-essential \
- && pip install uv \
+ && pip install "uv==0.13.14" \
  && printf 'torch==%s\ntorchaudio==%s\n' "$TORCH_VERSION" "$TORCH_VERSION" > /opt/constraints.txt \
  # torch first, from its own index; every later install is held to it by the constraints file
  && uv pip install --system -c /opt/constraints.txt --index-url "$TORCH_INDEX" "torch==$TORCH_VERSION" "torchaudio==$TORCH_VERSION" \
