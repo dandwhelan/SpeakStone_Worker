@@ -1,6 +1,21 @@
 """Single key presses without Enter, on Windows (msvcrt) and POSIX (termios)."""
+import os
 import sys
 import time
+
+ESC = 0x1b
+
+
+def key_from(data):
+    """One key from the bytes one key press sent to a POSIX terminal. -> lower-case character, "\x1b" for the Esc key,
+    or None. An arrow or function key sends ESC and more bytes ("\x1b[A" for up): that is no key. Until 2026-12-12 those
+    bytes were read one at a time, so Up was Esc and then "[" and "a", and Right ("\x1b[C") reached a screen as "c"."""
+    if not data:
+        return None
+    if data[0] == ESC:
+        return "\x1b" if len(data) == 1 else None
+    text = data.decode("utf-8", errors="ignore")
+    return text[0].lower() if text else None
 
 
 def drain():
@@ -56,8 +71,18 @@ class KeyReader:
             time.sleep(timeout)
             return None
         import select
-        r, _, _ = select.select([sys.stdin], [], [], timeout)
-        return sys.stdin.read(1).lower() if r else None
+        # The terminal's own bytes (os.read), not sys.stdin.read(1): that kept the rest of an arrow key in Python's
+        # buffer, where select() cannot see it, so the leftover letters arrived with the next key press instead.
+        fd = sys.stdin.fileno()
+        if not select.select([fd], [], [], timeout)[0]:
+            return None
+        data = os.read(fd, 64)
+        if not data:                                  # the terminal went away: do not spin
+            time.sleep(timeout)
+            return None
+        if data == bytes([ESC]) and select.select([fd], [], [], 0.05)[0]:
+            data += os.read(fd, 64)                   # the rest of an escape sequence that came in two reads
+        return key_from(data)
 
     def wait(self):
         while True:

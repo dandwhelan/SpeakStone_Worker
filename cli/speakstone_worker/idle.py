@@ -73,8 +73,9 @@ def on_battery():
             return False
     try:
         for p in glob.glob("/sys/class/power_supply/BAT*/status"):
-            if open(p).read().strip() == "Discharging":
-                return True
+            with open(p) as fh:                      # asked every few seconds: do not leave the file to the collector
+                if fh.read().strip() == "Discharging":
+                    return True
     except Exception:
         pass
     return False

@@ -22,7 +22,9 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-INDEX_TTS_COMMIT = "830f6f8"
+# The full commit (the v2.0.0 tag). GitHub resolves an archive link across the whole fork network, so a short one
+# could be made ambiguous, or name a commit pushed to someone's fork, by anyone who forks the repository.
+INDEX_TTS_COMMIT = "830f6f8f94a51fea23ab1d639027a86200075a4e"
 MIN_VRAM_MIB = 7900                      # 8 GB cards report 8192 MiB; 7900 leaves room for reserved memory
 # uv and ffmpeg are pinned (2026-12-12 review). Until 1.2.38 both were "latest": every new install could get a different
 # build, and BtbN replaces its "latest" ffmpeg every day, so an archive fetched just before a rebuild failed its checksum
