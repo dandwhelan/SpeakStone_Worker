@@ -15,7 +15,7 @@
 # rented GPU hosts provide. That is why the base is plain Python and not a CUDA image (several GB smaller).
 FROM python:3.11-slim-bookworm
 
-ARG INDEX_TTS_COMMIT=830f6f8
+ARG INDEX_TTS_COMMIT=830f6f8f94a51fea23ab1d639027a86200075a4e
 ARG TORCH_VERSION=2.8.0+cu128
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
 ARG BAKE_MODELS=1

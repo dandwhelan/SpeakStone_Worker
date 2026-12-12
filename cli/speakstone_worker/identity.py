@@ -8,6 +8,7 @@ or logged here.
 """
 import json
 import os
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -95,13 +96,18 @@ def save(install, info, now, enrolled="enrolled.json"):
 
 def _write(install, name, d):
     path = Path(install) / name
+    # one temp name per writer: the service and a menu window both refresh the label, and a shared name let one move
+    # the other's half-written file into place
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(d), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
-        pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def refresh(install, base, opener=open_url, now=None, timeout=TIMEOUT, force=False):

@@ -2,6 +2,7 @@
 Also what the live board shows: words, audio minutes, history and events."""
 import calendar
 import json
+import math
 import os
 import re
 import subprocess
@@ -235,6 +236,14 @@ def gpu_total_mib(runner=subprocess.run, env=None):
     return g["mem_total_mib"] if g else None
 
 
+def _seconds(v):
+    """A time from the site, or None unless it is a finite number of seconds, 0 or more. The board prints it with
+    format_duration (int()), so a string, a list or "inf" from the site stopped the board."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        return None
+    return v
+
+
 def fetch_queue(api_base, opener=open_url, timeout=8):
     """Public figures from /api/network/stats. None when unreachable.
 
@@ -247,7 +256,7 @@ def fetch_queue(api_base, opener=open_url, timeout=8):
         t = d.get("totals") or {}
         ws = d.get("workers")
         return {"queued_lines": _int(q.get("queued_lines")) + _int(q.get("in_progress_lines")),
-                "eta_seconds": d.get("eta_seconds"),
+                "eta_seconds": _seconds(d.get("eta_seconds")),
                 "online": _int(t["workers_active"]) if t.get("workers_active") is not None else None,
                 "busy": sum(1 for w in ws if isinstance(w, dict) and w.get("state") == "working")
                 if isinstance(ws, list) else None}
