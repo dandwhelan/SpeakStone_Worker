@@ -6,6 +6,7 @@ environment only: never a command line, never a log line, never a file of ours.
 
   uv (portable) -> Python 3.11 -> index-tts 830f6f8 -> packages -> torch (PINNED) -> model -> extras -> ffmpeg -> enrol -> check
 """
+import glob
 import hashlib
 import json
 import os
@@ -71,6 +72,18 @@ EXTRAS_NEED = {"models--facebook--w2v-bert-2.0": ["config.json", "preprocessor_c
                "models--funasr--campplus": ["campplus_cn_common.bin"]}
 MODEL_FILES = ("config.yaml", "gpt.pth", "s2mel.pth", "bpe.model")
 TORCH_VERSION = "2.8.0+cu128"
+# The NVIDIA libraries torch 2.8.0+cu128 requires (its wheel metadata), exactly. They are about 3 GB of the setup
+# download and the same files for every Python version, and rented GPU machines (Vast.ai's images) already have these
+# very versions in their system Python. When one is found there it is copied into the install instead of downloaded
+# (owner, 2026-12-13: the setup download costs $0.85 on a rented box that charges $0.053/GB).
+TORCH_NVIDIA = ("nvidia_cublas_cu12-12.8.4.1", "nvidia_cuda_cupti_cu12-12.8.90", "nvidia_cuda_nvrtc_cu12-12.8.93",
+                "nvidia_cuda_runtime_cu12-12.8.90", "nvidia_cudnn_cu12-9.10.2.21", "nvidia_cufft_cu12-11.3.3.83",
+                "nvidia_cufile_cu12-1.13.1.3", "nvidia_curand_cu12-10.3.9.90", "nvidia_cusolver_cu12-11.7.3.90",
+                "nvidia_cusparse_cu12-12.5.8.93", "nvidia_cusparselt_cu12-0.7.1", "nvidia_nccl_cu12-2.27.3",
+                "nvidia_nvjitlink_cu12-12.8.93", "nvidia_nvtx_cu12-12.8.90")
+SYSTEM_SITE_GLOBS = ("/usr/local/lib/python3*/dist-packages", "/usr/local/lib/python3*/site-packages",
+                     "/usr/lib/python3/dist-packages", "/opt/conda/lib/python3*/site-packages",
+                     "/venv/*/lib/python3*/site-packages")
 WORKER_FILES = ("net_worker.py", "indextts2_worker.py", "runpod_worker.py")
 
 # Making voice lines switched off in the first-start menu: only what is needed for a worker key (the WoW-text upload
@@ -543,11 +556,91 @@ def step_packages(env):
     _run(env, "packages", _pip(env, "-e", env.engine_dir, "soundfile", "numpy", "huggingface_hub"))
 
 
+def venv_site_packages(env):
+    found = sorted(env.venv.glob("lib/python3*/site-packages"))
+    return found[0] if found else None
+
+
+def _record_files(dist_info):
+    """The files a dist-info's RECORD lists, relative to its site-packages, with their sizes (None when not given)."""
+    out = []
+    for line in (dist_info / "RECORD").read_text(encoding="utf-8").splitlines():
+        parts = line.rsplit(",", 2)
+        if len(parts) != 3 or not parts[0]:
+            continue
+        rel = parts[0]
+        if rel.startswith(("/", "..")) or "\\" in rel or "/../" in rel:
+            return None                        # anything outside site-packages: not a package to copy
+        out.append((rel, int(parts[2]) if parts[2].isdigit() else None))
+    return out
+
+
+def _link_or_copy(src, dst):
+    """-> True when dst was made, False when an identical file was already there (nvidia/__init__.py belongs to every
+    one of these packages: the first one made it)."""
+    if dst.exists():
+        if os.path.samefile(src, dst) or dst.stat().st_size == src.stat().st_size:
+            return False
+        dst.unlink()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)                      # same disk: no space used
+    except OSError:
+        shutil.copy2(src, dst)
+    return True
+
+
+def copy_system_nvidia(env, globs=SYSTEM_SITE_GLOBS):
+    """Linux only: copy each TORCH_NVIDIA package found, at exactly that version and complete (every file its RECORD
+    lists, at the listed size), from a system Python into the install's Python, so the torch install does not download
+    it. A package not found, or not complete, is left for the download. Never fails the setup. -> names copied."""
+    if env.is_win:
+        return []
+    dest = venv_site_packages(env)
+    if dest is None:
+        return []
+    copied = []
+    for name in TORCH_NVIDIA:
+        if (dest / f"{name}.dist-info").is_dir():
+            continue
+        for pattern in globs:
+            src = next((Path(d) for d in sorted(glob.glob(pattern)) if (Path(d) / f"{name}.dist-info" / "RECORD")
+                        .is_file()), None)
+            if src is None:
+                continue
+            try:
+                files = _record_files(src / f"{name}.dist-info")
+                if not files or any((not (src / rel).is_file()) or (size is not None and (src / rel).stat().st_size
+                                                                     != size) for rel, size in files):
+                    continue
+                done = []
+                try:
+                    for rel, _ in files:
+                        if _link_or_copy(src / rel, dest / rel):
+                            done.append(dest / rel)       # only files this package made are undone on a failure
+                except OSError:
+                    for f in done:
+                        f.unlink(missing_ok=True)
+                    shutil.rmtree(dest / f"{name}.dist-info", ignore_errors=True)
+                    continue
+                copied.append(name)
+                break
+            except (OSError, ValueError):
+                continue
+    if copied:
+        env.progress("torch", None, f"Using {len(copied)} graphics libraries already on this machine")
+    return copied
+
+
 def step_torch(env):
     # Pinned. Never `--reinstall torch` unpinned: it pulls the newest release (2.11 at the time), which breaks the engine.
     if torch_version(env) == TORCH_VERSION:
         env.progress("torch", 1, "Right version already installed, skipping")
     else:
+        try:
+            copy_system_nvidia(env)
+        except Exception:
+            pass                               # a download does the same job
         _run(env, "torch", _pip(env, *TORCH_PINS, index="--index-url"))
     _run(env, "torch", _pip(env, "--upgrade", "omegaconf>=2.3", "protobuf<3.21"))
 
