@@ -68,6 +68,70 @@ def test_export_round_trips_and_skips_bookkeeping():
     assert "sent" not in back                     # the add-on's own bookkeeping never leaves the PC
 
 
+GOSSIP_CONTEXT_SV = r'''
+SpeakStone_MainDB = {
+["harvest"] = {
+["gossip"] = {
+[12345] = {
+["npcName"] = "Lady Liadrin",
+["npcID"] = 12345,
+["texts"] = {
+"Greetings, $n.", -- [1]
+"The Sunwell burns bright.", -- [2]
+},
+["direct"] = {
+true, -- [1]
+},
+["via"] = {
+[2] = {
+501, -- [1]
+},
+},
+["ctx"] = {
+{
+["map"] = 2393,
+["lvl"] = 90,
+["aq"] = {
+90001, -- [1]
+},
+["act"] = {
+90002, -- [1]
+90003, -- [2]
+},
+}, -- [1]
+},
+["allChars"] = {
+{
+1, -- [1]
+3, -- [2]
+}, -- [1]
+},
+},
+["name:Signpost"] = {
+["npcName"] = "Signpost",
+["objectID"] = 424242,
+["texts"] = {
+"North: Silvermoon.", -- [1]
+},
+},
+},
+},
+}
+'''
+
+
+def test_gossip_context_travels_unchanged():
+    """Add-on gossip context (owner 2026-12-13): which option led to a reply, where and when it was heard, every kind
+    of character that heard it, and an object's id all reach the site exactly as the add-on stored them."""
+    h = wowtext.parse_saved_variables(GOSSIP_CONTEXT_SV)["SpeakStone_MainDB"]["harvest"]
+    batches, _, _ = wowtext.build_batches(h, {"locale": "enUS", "flavour": "retail"}, set(), "retail")
+    back = wowtext.parse_saved_variables(batches[0])["SpeakStone_MainExport"]["gossip"]
+    assert back == h["gossip"]
+    assert back[12345]["via"][2][1] == 501 and back[12345]["direct"][1] is True
+    assert back[12345]["ctx"][1]["act"] == {1: 90002, 2: 90003}
+    assert back["name:Signpost"]["objectID"] == 424242
+
+
 def test_big_store_is_cut_into_valid_pieces():
     h = {"quests": {i: {"description": {"text": "x" * 500}} for i in range(1, 201)}}
     batches, prints, _ = wowtext.build_batches(h, {"locale": "enUS"}, set(), "retail", max_bytes=20_000)
