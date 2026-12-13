@@ -46,7 +46,7 @@ from pathlib import Path
 
 # ----------------------------------------------------------------------------------------------- constants
 PROTOCOL = 1
-WORKER_VERSION = "1.2.41"
+WORKER_VERSION = "1.2.42"
 RECIPE = "idx2-v1"
 ENGINE = "indextts2"
 DEFAULT_API_BASE = "https://speakstone.beanw.co.uk"
@@ -73,6 +73,7 @@ STALL_CHECK_SECONDS = 2     # how often the progress signature is looked at (a f
 ENGINE_READY_MARKER = "[ENGINE-READY]"
 ENGINE_DONE_RE = re.compile(r"^\[JOB-DONE\] rc=(-?\d+)\s*$")
 UPLOAD_THREADS = 10       # a job is about 10 small clips and each PUT opens a new TLS connection, so all go at once
+REF_FETCH_THREADS = 8     # fetch reference clips in parallel over keep-alive connections
 FINISH_GRACE_SECONDS = 120   # a finished job may still upload and complete for this long after a stop is asked for
 BACKOFF_START = 5
 BACKOFF_CAP = 300
@@ -394,10 +395,18 @@ def pin(buf):
         if not n:
             return False
         if os.name == "nt":
-            k = ctypes.windll.kernel32
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32")
             k.VirtualLock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            k.VirtualLock.restype = wintypes.BOOL
             ok = bool(k.VirtualLock(ctypes.c_void_p(addr), ctypes.c_size_t(n)))
             if not ok:                                   # the working-set minimum is too small: grow it, try once more
+                k.GetCurrentProcess.restype = wintypes.HANDLE
+                k.GetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+                                                       ctypes.POINTER(ctypes.c_size_t)]
+                k.GetProcessWorkingSetSize.restype = wintypes.BOOL
+                k.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+                k.SetProcessWorkingSetSize.restype = wintypes.BOOL
                 lo, hi = ctypes.c_size_t(), ctypes.c_size_t()
                 h = k.GetCurrentProcess()
                 if k.GetProcessWorkingSetSize(h, ctypes.byref(lo), ctypes.byref(hi)):
@@ -609,9 +618,10 @@ def smi(query, env=None):
 
 
 def query_gpu():
-    """The only place nvidia-smi is called. Degrades to nulls when it is missing or unreadable."""
+    """The only place nvidia-smi is called for live/claim stats. Also refreshes _telemetry_cache when temperature and
+    power are returned so a heartbeat does not spawn nvidia-smi twice. Degrades to nulls when missing or unreadable."""
     try:
-        r = subprocess.run(smi("name,memory.total,memory.free,memory.used,utilization.gpu"),
+        r = subprocess.run(smi("name,memory.total,memory.free,memory.used,utilization.gpu,temperature.gpu,power.draw"),
                            capture_output=True, text=True, timeout=15)
         if r.returncode != 0 or not r.stdout.strip():
             return dict(NULL_GPU)
@@ -624,8 +634,15 @@ def query_gpu():
                 return int(float(s))
             except ValueError:
                 return None
-        return {"name": parts[0][:64] or None, "vram_total_mib": num(parts[1]), "vram_free_mib": num(parts[2]),
-                "gpu_mem_used_mib": num(parts[3]), "gpu_util": num(parts[4])}
+        res = {"name": parts[0][:64] or None, "vram_total_mib": num(parts[1]), "vram_free_mib": num(parts[2]),
+               "gpu_mem_used_mib": num(parts[3]), "gpu_util": num(parts[4])}
+        if len(parts) >= 7:
+            tel = {"gpu_temp_c": _bounded(parts[5], 0, 120), "gpu_mem_used_mib": _bounded(parts[3], 0, 10 ** 7),
+                   "gpu_mem_total_mib": _bounded(parts[1], 0, 10 ** 7), "gpu_util_pct": _bounded(parts[4], 0, 100),
+                   "gpu_power_w": _bounded(parts[6], 0, 10 ** 5, as_float=True)}
+            tel = {k: v for k, v in tel.items() if v is not None}
+            _telemetry_cache["t"], _telemetry_cache["v"] = time.monotonic(), tel or None
+        return res
     except (OSError, subprocess.SubprocessError):
         return dict(NULL_GPU)
 
@@ -978,13 +995,29 @@ def set_transfer_policy(api_base):
     _transfer_api["loopback"] = _is_loopback(host)
 
 
+DNS_CACHE_TTL = 60.0
+_dns_cache = {}
+_dns_lock = threading.Lock()
+
+
 def _resolve_ips(host):
     """Every address `host` resolves to here, or [] when it does not resolve (the connection then fails by itself, or
-    goes through a proxy that does its own lookup)."""
+    goes through a proxy that does its own lookup). Cached briefly so a burst of requests to one host does not repeat
+    the same lookup."""
+    now = time.monotonic()
+    with _dns_lock:
+        hit = _dns_cache.get(host)
+        if hit is not None and now < hit[0]:
+            return hit[1]
     try:
-        return [ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
+        ips = [ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
     except (OSError, UnicodeError, ValueError):
         return []
+    with _dns_lock:
+        if len(_dns_cache) > 256:
+            _dns_cache.clear()
+        _dns_cache[host] = (now + DNS_CACHE_TTL, ips)
+    return ips
 
 
 def _resolves_local(host, resolve=None):
@@ -1075,7 +1108,8 @@ class ConnPool:
 
     def _new(self, key, timeout):
         scheme, host, port, proxy = key
-        self.opened += 1
+        with self._lock:
+            self.opened += 1
         if scheme == "http":
             return http.client.HTTPConnection(host, port, timeout=timeout)
         if not proxy:
@@ -1179,6 +1213,78 @@ class ConnPool:
         raise NetError("connection closed")      # not reached
 
 
+    def get_verified(self, url, cap, timeout):
+        """Stream a GET over a pooled keep-alive connection, capped at `cap` bytes. -> (bytes read, sha256, bytearray).
+        Raises NetError on HTTP != 2xx or connection error."""
+        parts = urllib.parse.urlsplit(url)
+        key = self._key(parts)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        hdrs = {"User-Agent": "Python-urllib/%s.%s" % sys.version_info[:2], "Connection": "keep-alive"}
+        for attempt in (1, 2):
+            conn = self._take(key)
+            reused = conn is not None
+            if conn is None:
+                conn = self._new(key, timeout)
+            else:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+            try:
+                conn.request("GET", path, headers=hdrs)
+                r = conn.getresponse()
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionAbortedError,
+                    http.client.BadStatusLine) as e:
+                conn.close()
+                if reused and attempt == 1:
+                    continue
+                raise NetError(describe_exc(e)) from None
+            except (OSError, TimeoutError, ValueError, http.client.HTTPException) as e:
+                conn.close()
+                raise NetError(describe_exc(e)) from None
+            except BaseException:
+                conn.close()
+                raise
+            if r.status < 200 or r.status >= 300:
+                conn.close()
+                raise NetError(f"HTTP {r.status}")
+            try:
+                declared = int(r.headers.get("Content-Length"))
+            except (TypeError, ValueError):
+                declared = None
+            if declared is not None and declared > cap:
+                conn.close()
+                return declared, "", b""             # refused before reading a byte
+            h = hashlib.sha256()
+            n = 0
+            buf = bytearray()
+            over = False
+            try:
+                while True:
+                    chunk = r.read(1 << 16)
+                    if not chunk:
+                        break
+                    n += len(chunk)
+                    if n > cap:                      # longer than declared: stop, the caller reports a mismatch
+                        over = True
+                        break
+                    h.update(chunk)
+                    buf += chunk
+            except (OSError, TimeoutError, ValueError, http.client.HTTPException) as e:
+                conn.close()
+                raise NetError(describe_exc(e)) from None
+            except BaseException:
+                conn.close()
+                raise
+            if r.will_close or over:
+                conn.close()
+            else:
+                self._give(key, conn)
+            return n, h.hexdigest(), buf
+        raise NetError("connection closed")      # not reached
+
+
 _POOL = ConnPool()
 
 
@@ -1206,49 +1312,50 @@ def download_verified(url, expected_bytes, expected_sha, timeout=60):
     """Read a presigned GET into memory (no Authorization header). -> (bytes read, sha256, data as a bytearray, so the
     caller can pin and later wipe it). Raises NetError.
     Never holds more than expected_bytes + REF_MARGIN_BYTES; a longer stream makes the returned count exceed
-    expected_bytes. Nothing is written to disk: a reference is a person's voice and is kept only while a job uses it."""
+    expected_bytes. Nothing is written to disk: a reference is a person's voice and is kept only while a job uses it.
+    Reuses keep-alive connections via _POOL."""
     check_url(url)
-    req = urllib.request.Request(url, method="GET")
-    h = hashlib.sha256()
-    n = 0
     cap = int(expected_bytes) + REF_MARGIN_BYTES
-    buf = bytearray()
     try:
-        with _opener(url).open(req, timeout=timeout) as r:
-            try:
-                declared = int(r.headers.get("Content-Length"))
-            except (TypeError, ValueError):
-                declared = None
-            if declared is not None and declared > cap:
-                return declared, "", b""             # refused before reading a byte
-            while True:
-                chunk = r.read(1 << 16)
-                if not chunk:
-                    break
-                n += len(chunk)
-                if n > cap:                          # longer than declared: stop, the caller reports a mismatch
-                    break
-                h.update(chunk)
-                buf += chunk
-    except urllib.error.HTTPError as e:
-        raise NetError(f"HTTP {e.code}") from None
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
-        raise NetError(describe_exc(e)) from None
+        return _POOL.get_verified(url, cap, timeout)
+    except NetError:
+        raise
     except Exception as e:
         raise NetError(describe_exc(e)) from None
-    return n, h.hexdigest(), buf
 
 
 def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
     if os.name == "nt":
         try:
-            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True,
-                                 text=True, timeout=20).stdout
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k.OpenProcess.restype = wintypes.HANDLE
+            k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k.GetExitCodeProcess.restype = wintypes.BOOL
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle.restype = wintypes.BOOL
+            h = k.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5          # ERROR_ACCESS_DENIED: alive, owned by another user
+            try:
+                code = wintypes.DWORD()
+                if not k.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259                     # STILL_ACTIVE
+            finally:
+                k.CloseHandle(h)
         except Exception:
             return True
-        return f'"{pid}"' in out
     try:
-        os.kill(int(pid), 0)
+        os.kill(pid, 0)
         return True
     except ProcessLookupError:
         return False
@@ -1918,6 +2025,7 @@ class Worker:
         self._ping_fail_at = None
         self.engine = None           # EngineHost, created on the first job when engine_keep is on
         self.tier = None             # the key's tier from /api/worker/me
+        self._gpu_name = None        # cached GPU name so build_manifest does not spawn nvidia-smi again
 
     # ---- engine kept loaded between jobs
     def engine_keep(self):
@@ -2088,6 +2196,8 @@ class Worker:
     # ---- telemetry
     def live_fields(self, ctx):
         g = self.gpu_query() or {}
+        if g.get("name"):
+            self._gpu_name = g["name"]
         hours = max((time.time() - self.session_t0) / 3600.0, 1e-9)
         clips = self.session_clips + (ctx.lines_done() if ctx else 0)
         live = {"gpu_util": g.get("gpu_util"), "gpu_mem_used_mib": g.get("gpu_mem_used_mib"),
@@ -2103,6 +2213,8 @@ class Worker:
 
     def claim_body(self, resume):
         g = self.gpu_query() or {}
+        if g.get("name"):
+            self._gpu_name = g["name"]
         # a public-tier key belongs to an anonymous volunteer: their computer's name, card model and OS build are not
         # sent, only what scheduling needs (memory, load) and the OS family
         anon = self.anonymous()
@@ -2683,12 +2795,16 @@ class Worker:
     # ---- refs (8.3 step 5)
     def ensure_refs(self, ctx, ref_urls):
         """Fetch the job's clips into ctx.refs, in memory. Each is fetched once per job, when the job starts, and goes
-        with the job: nothing is written to disk and nothing is kept for a later job."""
+        with the job: nothing is written to disk and nothing is kept for a later job. Multiple refs are fetched in
+        parallel over keep-alive connections."""
+        todo = []
+        seen = set(ctx.refs)
         for r in ctx.payload["refs"]:
             sha, ext, size = r["sha256"], r["ext"], r["bytes"]
             name = f"{sha}.{ext}"
-            if name in ctx.refs:
+            if name in seen:
                 continue
+            seen.add(name)
             entry = ref_urls.get(sha)
             url = entry.get("url") if isinstance(entry, dict) else None
             if not url:
@@ -2706,8 +2822,17 @@ class Worker:
                 check_url(url)
             except NetError as e:
                 raise JobFail("ref_download", str(e)[:200], True, True) from None
+            todo.append((sha, name, size, url, secret))
+        if not todo:
+            return
+        refs_lock = threading.Lock()
+        cancel = threading.Event()
+
+        def fetch_one(sha, name, size, url, secret):
             last = ""
             for attempt in range(1, 4):
+                if cancel.is_set():
+                    return
                 ctx.check()
                 t0 = time.time()
                 try:
@@ -2728,11 +2853,33 @@ class Worker:
                     raise JobFail("ref_mismatch", "reference clip does not match its sha256", True, True)
                 if secret is None:
                     pin(data)
-                ctx.refs[name] = data
+                with refs_lock:
+                    if cancel.is_set():
+                        release(data)
+                        return
+                    ctx.refs[name] = data
                 self.log.event("ref_fetch", ctx.job_id, ref=sha[:12], bytes=n, seconds=round(time.time() - t0, 1))
-                break
-            else:
-                raise JobFail("ref_download", f"reference download failed: {last}"[:200], True, True)
+                return
+            raise JobFail("ref_download", f"reference download failed: {last}"[:200], True, True)
+
+        if len(todo) == 1:
+            fetch_one(*todo[0])
+            return
+        pool = ThreadPoolExecutor(max_workers=min(REF_FETCH_THREADS, len(todo)), thread_name_prefix="ref-fetch")
+        futs = [pool.submit(fetch_one, *item) for item in todo]
+        try:
+            pending = set(futs)
+            while pending:
+                done, pending = futures_wait(pending, timeout=0.25, return_when=FIRST_EXCEPTION)
+                for f in done:
+                    f.result()
+                if pending:
+                    ctx.check()
+        except BaseException:
+            cancel.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
 
     @staticmethod
     def refs_json(ctx):
@@ -2905,8 +3052,9 @@ class Worker:
                     return
                 self.sleep(2 * attempt, ctx)
                 if refresh:
+                    refreshed = self.request_upload_urls(ctx, [f for f in files if f["index"] == i])
                     with url_lock:
-                        urls.update(self.request_upload_urls(ctx, [f for f in files if f["index"] == i]))
+                        urls.update(refreshed)
                         entry = urls.get(i)
             v["key"] = entry["key"]
 
@@ -2967,7 +3115,7 @@ class Worker:
                               "qc_why": _s200(rec.get("why")) or "held by worker QC"})
         return {"v": 1, "worker_version": WORKER_VERSION, "model_hash": self.model_hash,
                 "model_revision": self.revision, "torch_version": _s200(torch_v) or "unknown",
-                "gpu": None if self.anonymous() else ((self.gpu_query() or {}).get("name") or "unknown"),
+                "gpu": None if self.anonymous() else (self._gpu_name or (self.gpu_query() or {}).get("name") or "unknown"),
                 "bitrate": ctx.payload["settings"]["bitrate"], "started_at": ctx.started_at,
                 "finished_at": utc_iso(), "lines": lines}
 

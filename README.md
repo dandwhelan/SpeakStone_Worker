@@ -247,6 +247,20 @@ docker run --gpus all -e SSW_WORKER_KEY=sswk_... speakstone-worker
 - Optional settings: `SSW_MACHINE_NAME`, `SSW_DATA` (where work files and fetched model files go).
 - Stopping the container gives the current job back to the queue.
 
+### Engine optimizations (CUDA)
+
+On CUDA GPUs, `indextts2_worker.py` enables three optimizations by default (same weights, no extra packages):
+
+- **GPT SDPA attention** (`IDX2_GPT_SDPA=0` to disable): uses PyTorch's built-in fused scaled dot-product attention
+  for GPT-2 instead of eager attention.
+- **`s2mel` FP16 diffusion** (`IDX2_S2MEL_FP16=0` to disable): casts `s2mel`'s CFM diffusion weights directly to
+  `float16` (10-bit precision, matching FP32 `>4 kHz` clarity and LUFS while halving diffusion VRAM and avoiding
+  8 GB spills, with an automatic FP32 fallback if any clip produces NaN/Inf). `w2v-bert` and `BigVGAN` remain in FP32.
+- **Offline-first cache load:** when all four Hugging Face helper repos are already cached locally, model reloads skip
+  per-file Hub metadata checks (~17–21 s vs ~37 s), falling back to online automatically if any file is missing.
+- **Parallel keep-alive reference fetching:** `net_worker.py` fetches job voice references in parallel (up to 8
+  threads) over pooled keep-alive HTTPS connections.
+
 ### Model hash
 
 ```

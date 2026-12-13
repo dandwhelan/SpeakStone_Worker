@@ -285,11 +285,132 @@ def headroom_prescale():
     return HEADROOM_PRESCALE if _HEADROOM_HOOKED else 1.0
 
 
+def gpt_sdpa_enabled(environ=None):
+    """Use PyTorch's built-in SDPA/FlashAttention for GPT-2 instead of eager attention (same weights, no extra
+    packages; A/B approved 2026-12-13). IDX2_GPT_SDPA=0 turns it off."""
+    env = os.environ if environ is None else environ
+    return (env.get("IDX2_GPT_SDPA") or "1").strip() != "0"
+
+
+def s2mel_fp16_enabled(environ=None):
+    """Run s2mel's CFM diffusion in float16 (10-bit precision, matches FP32 >4 kHz clarity and LUFS while halving
+    diffusion VRAM and speeding up 8 GB cards by up to +47%; A/B approved 2026-12-13). IDX2_S2MEL_FP16=0 turns it off."""
+    env = os.environ if environ is None else environ
+    return (env.get("IDX2_S2MEL_FP16") or "1").strip() != "0"
+
+
+def install_s2mel_fp16_hook(tts):
+    """Cast s2mel's CFM module directly to float16 and run its inference under autocast(float16, cache_enabled=False).
+    Casting the weights directly avoids duplicating FP32 + FP16 weights in VRAM (which caused 8 GB spill under plain
+    autocast). Includes an automatic FP32 fallback if any clip ever produces NaN/Inf."""
+    s2mel = getattr(tts, "s2mel", None)
+    models = getattr(s2mel, "models", None)
+    cfm = models.get("cfm") if isinstance(models, dict) else None
+    if cfm is None or getattr(cfm, "_idx2_s2mel_fp16", False):
+        return False
+    cfm.to(torch.float16)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    orig_infer = cfm.inference
+    state = {"fp16": True}
+
+    def wrapped_infer(*args, **kwargs):
+        if state["fp16"]:
+            with torch.amp.autocast("cuda", dtype=torch.float16, cache_enabled=False):
+                out = orig_infer(*args, **kwargs)
+            if torch.is_tensor(out) and not torch.isfinite(out).all():
+                print("[warn] s2mel fp16 produced non-finite values; falling back to fp32 for this and future clips",
+                      file=sys.stderr, flush=True)
+                state["fp16"] = False
+                cfm.to(torch.float32)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                return orig_infer(*args, **kwargs)
+            return out
+        return orig_infer(*args, **kwargs)
+
+    cfm.inference = wrapped_infer
+    cfm._idx2_s2mel_fp16 = True
+    return True
+
+
+def _build_indextts2(IndexTTS2, kw, use_sdpa):
+    """Instantiate IndexTTS2, temporarily defaulting transformers.GPT2Config to attn_implementation='sdpa' when
+    use_sdpa is True, and always restoring the original class afterwards."""
+    if not use_sdpa:
+        return IndexTTS2(**kw)
+    import transformers
+    import indextts.gpt.model_v2 as mv2
+    orig_t = transformers.GPT2Config
+    orig_m = getattr(mv2, "GPT2Config", orig_t)
+
+    class _SdpaGPT2Config(orig_t):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("attn_implementation", "sdpa")
+            super().__init__(*args, **kwargs)
+
+    transformers.GPT2Config = _SdpaGPT2Config
+    mv2.GPT2Config = _SdpaGPT2Config
+    try:
+        return IndexTTS2(**kw)
+    finally:
+        transformers.GPT2Config = orig_t
+        mv2.GPT2Config = orig_m
+
+
+HF_REQUIRED_REPOS = (
+    "models--amphion--MaskGCT",
+    "models--facebook--w2v-bert-2.0",
+    "models--funasr--campplus",
+    "models--nvidia--bigvgan_v2_22khz_80band_256x",
+)
+
+
+def _hf_cache_complete(cache_dir):
+    """True when all four HF repos IndexTTS-2 loads are already cached locally, so load_model() can skip per-file
+    network metadata checks and fall back to online only if a file is missing."""
+    if not cache_dir:
+        return False
+    root = Path(cache_dir)
+    for repo in HF_REQUIRED_REPOS:
+        snaps = root / repo / "snapshots"
+        try:
+            if not snaps.is_dir() or not any(snaps.iterdir()):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _set_hf_offline(enabled):
+    if enabled:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    else:
+        os.environ.pop("HF_HUB_OFFLINE", None)
+        os.environ.pop("TRANSFORMERS_OFFLINE", None)
+    try:
+        import huggingface_hub.constants as _hfc
+        _hfc.HF_HUB_OFFLINE = bool(enabled)
+    except ImportError:
+        pass
+    try:
+        import transformers.utils.hub as _tuh
+        if hasattr(_tuh, "_is_offline_mode"):
+            _tuh._is_offline_mode = bool(enabled)
+    except ImportError:
+        pass
+
+
 def load_model(device):
     if not (MODEL_DIR / "config.yaml").exists():
         print(f"[FATAL] IndexTTS-2 weights not found in {MODEL_DIR} (set INDEXTTS2_DIR, or download "
               f"{MODEL_REPO} there with snapshot_download(local_dir=...)).", file=sys.stderr)
         sys.exit(1)
+    try_offline = _hf_cache_complete(HF_CACHE)
+    if try_offline:
+        # Set before importing indextts.infer_v2 so transformers reads TRANSFORMERS_OFFLINE at import time too.
+        _set_hf_offline(True)
     import indextts.infer_v2
     class DummyQwenEmotion:
         def __init__(self, *args, **kwargs):
@@ -305,10 +426,31 @@ def load_model(device):
     except ImportError:
         pass
     from indextts.infer_v2 import IndexTTS2
-    tts = IndexTTS2(cfg_path=str(MODEL_DIR / "config.yaml"), model_dir=str(MODEL_DIR), use_fp16=(device == "cuda"),
-                    device=device, use_cuda_kernel=os.environ.get("IDX2_CUDA_KERNEL") == "1",
-                    use_deepspeed=os.environ.get("IDX2_DEEPSPEED") == "1",
-                    use_accel=USE_ACCEL)   # needs flash-attn; timing test 2026-11-07
+    kw = dict(cfg_path=str(MODEL_DIR / "config.yaml"), model_dir=str(MODEL_DIR), use_fp16=(device == "cuda"),
+              device=device, use_cuda_kernel=os.environ.get("IDX2_CUDA_KERNEL") == "1",
+              use_deepspeed=os.environ.get("IDX2_DEEPSPEED") == "1",
+              use_accel=USE_ACCEL)   # needs flash-attn; timing test 2026-11-07
+    use_sdpa = (device == "cuda") and gpt_sdpa_enabled()
+    tts = None
+    offline_err = None
+    if try_offline:
+        try:
+            tts = _build_indextts2(IndexTTS2, kw, use_sdpa)
+        except Exception as e:
+            offline_err = str(e)
+        finally:
+            _set_hf_offline(False)
+    if tts is None:
+        if offline_err is not None:
+            # Retry outside the except block so the traceback no longer holds any half-built model on the GPU.
+            print(f"[IndexTTS-2] offline cache load fell back to online: {offline_err}", flush=True)
+            import gc
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        tts = _build_indextts2(IndexTTS2, kw, use_sdpa)
+    if use_sdpa:
+        print("[IndexTTS-2] GPT SDPA attention on", flush=True)
     if USE_ACCEL:
         print("[warn] IDX2_USE_ACCEL=1: the accel engine ignores num_beams and repetition_penalty", file=sys.stderr)
     # The text-emotion model (Qwen 0.6B, ~1.2 GB on the GPU) is only used for emo_text; we always give an emotion VECTOR, so it
@@ -325,6 +467,10 @@ def load_model(device):
             torch.cuda.empty_cache()
     except Exception as e:
         print(f"[warn] could not free the text-emotion model: {e}", file=sys.stderr)
+    if device == "cuda" and s2mel_fp16_enabled():
+        if install_s2mel_fp16_hook(tts):
+            print("[IndexTTS-2] s2mel fp16 on: CFM diffusion in float16 (cache_enabled=False, FP32 NaN fallback)",
+                  flush=True)
     if headroom_enabled():
         install_headroom_hook()
         print("[IndexTTS-2] headroom on: loud peaks kept, clip peak held at <= 0.98 before levelling", flush=True)
@@ -443,10 +589,18 @@ def pin(buf):
         if not n:
             return False
         if os.name == "nt":
-            k = ctypes.windll.kernel32
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32")
             k.VirtualLock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            k.VirtualLock.restype = wintypes.BOOL
             ok = bool(k.VirtualLock(ctypes.c_void_p(addr), ctypes.c_size_t(n)))
             if not ok:                                   # the working-set minimum is too small: grow it, try once more
+                k.GetCurrentProcess.restype = wintypes.HANDLE
+                k.GetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+                                                       ctypes.POINTER(ctypes.c_size_t)]
+                k.GetProcessWorkingSetSize.restype = wintypes.BOOL
+                k.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+                k.SetProcessWorkingSetSize.restype = wintypes.BOOL
                 lo, hi = ctypes.c_size_t(), ctypes.c_size_t()
                 h = k.GetCurrentProcess()
                 if k.GetProcessWorkingSetSize(h, ctypes.byref(lo), ctypes.byref(hi)):
