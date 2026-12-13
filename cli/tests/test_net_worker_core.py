@@ -420,10 +420,10 @@ def test_stop_during_upload_still_completes(tmp_path, monkeypatch, puts):
     w, state = make_worker(tmp_path, monkeypatch, api)
     real = w.upload_all
 
-    def upload_then_stop(ctx, st):
+    def upload_then_stop(ctx, st, **kw):
         (w.work / "STOP").write_text("")                     # the user asks to stop while the clips go up
         assert w.stop_requested()
-        return real(ctx, st)
+        return real(ctx, st, **kw)
     w.upload_all = upload_then_stop
     try:
         w.handle_job(job(JOB1))
@@ -608,9 +608,9 @@ def test_drain_finishes_the_job_in_hand_claims_nothing_more_and_exits_ok(tmp_pat
     w, state = make_worker(tmp_path, monkeypatch, api)
     real = w.upload_all
 
-    def upload_then_drain(ctx, st):
+    def upload_then_drain(ctx, st, **kw):
         (w.work / nw.DRAIN_FILE).write_text("")             # the app asks while the job is still going up
-        return real(ctx, st)
+        return real(ctx, st, **kw)
     w.upload_all = upload_then_drain
     assert w.run() == nw.EXIT_OK
     assert api.routes().count("claim") == 1 and "complete" in api.routes() and "fail" not in api.routes()

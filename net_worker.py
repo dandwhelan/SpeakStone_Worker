@@ -46,7 +46,7 @@ from pathlib import Path
 
 # ----------------------------------------------------------------------------------------------- constants
 PROTOCOL = 1
-WORKER_VERSION = "1.2.42"
+WORKER_VERSION = "1.2.43"
 RECIPE = "idx2-v1"
 ENGINE = "indextts2"
 DEFAULT_API_BASE = "https://speakstone.beanw.co.uk"
@@ -73,7 +73,11 @@ STALL_CHECK_SECONDS = 2     # how often the progress signature is looked at (a f
 ENGINE_READY_MARKER = "[ENGINE-READY]"
 ENGINE_DONE_RE = re.compile(r"^\[JOB-DONE\] rc=(-?\d+)\s*$")
 UPLOAD_THREADS = 10       # a job is about 10 small clips and each PUT opens a new TLS connection, so all go at once
+UPLOAD_WAITS = (2, 4)            # one file, while all go up at once: three tries
+UPLOAD_SERIAL_WAITS = (5, 15, 30, 60)   # then, for files still not up, one at a time: four more tries
 REF_FETCH_THREADS = 8     # fetch reference clips in parallel over keep-alive connections
+BG_DELIVERY = os.environ.get("SSW_BG_UPLOAD", "1") != "0"   # 0: a job's upload retries block the next job
+BG_DELIVERY_GRACE_SECONDS = 900   # a job finishing in the background may keep uploading this long after a stop
 FINISH_GRACE_SECONDS = 120   # a finished job may still upload and complete for this long after a stop is asked for
 BACKOFF_START = 5
 BACKOFF_CAP = 300
@@ -234,6 +238,14 @@ def last_error_line(log_path, offset=0, max_bytes=65536):
 # problem: the job goes back to the queue for another worker.
 SITE_FAULT_REASONS = ("upload_failed", "ref_download", "net_error")
 NOT_COUNTED_REASONS = SITE_FAULT_REASONS + ("gpu_oom",)
+
+
+class UploadIncomplete(Exception):
+    """The parallel upload round left some files not up; upload_all was told not to do the slow round itself."""
+
+    def __init__(self, indexes):
+        super().__init__(f"{len(indexes)} files not up")
+        self.indexes = indexes
 
 
 class JobFail(Exception):
@@ -1714,6 +1726,8 @@ class JobCtx:
         self.worker = None
         self.oom_tries = 0           # engine restarts after "out of memory" in this job (one is allowed)
         self.grace_until = None      # set once every line is made: from then on only a lost lease may abort
+        self.background = False      # delivering on its own thread while the next job is made
+        self.hb = None
         self.refs = {}               # clip name -> bytes, in memory only, for this job's runs
         self.load_s = 0.0            # engine start to ready, summed over this job's runs (0 when a loaded one was reused)
         self.synth_s = 0.0           # time spent in run_synth, summed over this job's runs
@@ -1774,6 +1788,8 @@ class JobCtx:
         if self.lost.is_set():
             raise LeaseLost(self.lost_status)
         if self.in_grace():
+            if self.background:      # the engine belongs to the job being made now: leave it alone
+                return
             # the job finishes, but a local program that wants the GPU still gets the idle engine's memory now
             w = self.worker
             if w is not None and w.engine_alive() and w.yield_busy():
@@ -2006,6 +2022,8 @@ class Worker:
         self.max_cycles = max_cycles
         self.install_signals = install_signals
         self.stop_event = threading.Event()
+        self._deliveries = {}         # job id -> thread finishing that job's upload and complete
+        self._bg_lock = threading.Lock()
         self.backoff = Backoff()
         self.soft_backoff = Backoff()    # failures that are the site, the network or the card's capacity: a wait, no count
         self.idle_delay = IDLE_BASE_SECONDS
@@ -2245,9 +2263,10 @@ class Worker:
 
     def scan_resume(self):
         ids = []
+        busy = self.delivering()            # a job finishing in the background is not offered back, nor deleted
         if self.jobs_dir.is_dir():
             for d in sorted(self.jobs_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-                if not d.is_dir():
+                if not d.is_dir() or d.name in busy:
                     continue
                 st = d / "state.json"
                 ok = False
@@ -2476,6 +2495,7 @@ class Worker:
             self.log.event("stop", None, reason=str(e) or "exit", code=e.code)
             return e.code
         finally:
+            self.wait_deliveries()
             self.engine_shutdown("exit", graceful=True)
 
     def cycle(self):
@@ -2492,6 +2512,12 @@ class Worker:
         for jid in resume:
             if jid != returned:
                 self.delete_job_dir(jid)
+        if returned is not None and returned in self.delivering():
+            # At its lease limit (max_leases 1, the default) the site hands back the job this worker holds. It is
+            # still uploading on its own thread: wait for it, then claim again. With max_leases 2 a new job comes.
+            self.log.event("idle", returned, reason="delivering")
+            self.wait_deliveries(returned)
+            return
         if not isinstance(job, dict):
             reason = data.get("reason") or ("paused" if status == 403 else "none")
             hint = None
@@ -2554,6 +2580,7 @@ class Worker:
         except (TypeError, ValueError):
             interval = HEARTBEAT_SECONDS
         hb = Heartbeat(self, ctx, max(0.05, interval))
+        ctx.hb = hb
         self.log.event("resume" if job.get("resumed") else "claim", job_id, attempt=attempt, lines=ctx.n,
                        lease_until=job.get("lease_expires_at"))
         hb.start()
@@ -2594,7 +2621,8 @@ class Worker:
             after_wait = self.after_fail(ctx, JobFail("worker_error", f"unexpected {type(e).__name__} in the worker",
                                                       True, True))
         finally:
-            hb.stop()
+            if not ctx.background:          # a background delivery stops its own heartbeat when it is done
+                hb.stop()
             for data in ctx.refs.values():          # the voices go with the job, whatever way it ended
                 release(data)
             ctx.refs.clear()
@@ -2751,8 +2779,21 @@ class Worker:
             raise fail
 
         ctx.start_grace()      # every line is made: only a lost lease (or the grace running out) stops the delivery
+        try:
+            # When files fail to go up, the slow retries are done on their own thread while this worker makes the
+            # next job (owner, 2026-12-13: "retry while generating more files in parallel so it's not wasting time").
+            self.upload_all(ctx, st, second_round=not self.can_background())
+        except UploadIncomplete as e:
+            self.background_delivery(ctx, st, t_run, e)
+            return
+        self.deliver(ctx, st, t_run, uploaded=True)
+
+    def deliver(self, ctx, st, t_run, uploaded):
+        """Upload (unless uploaded: every file is already up), complete, count. Runs on the job's thread, or on its own
+        thread for a background delivery."""
         for upload_round in range(3):
-            self.upload_all(ctx, st)
+            if not (upload_round == 0 and uploaded):
+                self.upload_all(ctx, st, only_missing=upload_round == 0)
             ctx.check()
             manifest = self.build_manifest(ctx, st, t_run)
             status, data = self.post_job("complete", {"manifest": manifest}, ctx)
@@ -2791,6 +2832,58 @@ class Worker:
                        already=data.get("already"), words=job_words, audio=round(job_audio), load_s=load_s,
                        gen_s=gen_s, gen_wph=gen_wph)
         self.delete_job_dir(ctx.job_id)
+
+    # ---- background delivery
+    def delivering(self):
+        with self._bg_lock:
+            for jid, t in list(self._deliveries.items()):
+                if not t.is_alive():
+                    del self._deliveries[jid]
+            return set(self._deliveries)
+
+    def can_background(self):
+        return BG_DELIVERY and not self.delivering()      # one at a time
+
+    def background_delivery(self, ctx, st, t_run, inc):
+        ctx.background = True
+        ctx.start_grace(BG_DELIVERY_GRACE_SECONDS)
+        self.log.event("upload", ctx.job_id, background=len(inc.indexes))
+        t = threading.Thread(target=self._deliver_bg, args=(ctx, st, t_run), daemon=True, name="deliver")
+        with self._bg_lock:
+            self._deliveries[ctx.job_id] = t
+        t.start()
+
+    def _deliver_bg(self, ctx, st, t_run):
+        try:
+            self.deliver(ctx, st, t_run, uploaded=False)
+        except LeaseLost as e:
+            self.log.event("lease_lost", ctx.job_id, status=e.status, where="delivery")
+            self.delete_job_dir(ctx.job_id)
+        except JobFail as f:
+            try:
+                self.send_fail(ctx, f)
+            except Exception as e:
+                self.log.event("fail", ctx.job_id, reason=f.reason, note=f"not delivered: {describe_exc(e)}")
+        except (Stop, ExitRun, Drained, Yield):
+            self.release(ctx)
+        except Exception as e:
+            self.log.event("error", ctx.job_id, where="delivery", error=type(e).__name__)
+            try:
+                self.send_fail(ctx, JobFail("worker_error", f"unexpected {type(e).__name__} in the worker", True, True))
+            except Exception:
+                pass
+        finally:
+            if ctx.hb is not None:
+                ctx.hb.stop()
+            with self._bg_lock:
+                self._deliveries.pop(ctx.job_id, None)
+
+    def wait_deliveries(self, job_id=None):
+        """Wait for a background delivery (job_id) or all of them, bounded by their grace."""
+        with self._bg_lock:
+            threads = [t for j, t in self._deliveries.items() if job_id is None or j == job_id]
+        for t in threads:
+            t.join(BG_DELIVERY_GRACE_SECONDS + 60)
 
     # ---- refs (8.3 step 5)
     def ensure_refs(self, ctx, ref_urls):
@@ -3013,8 +3106,15 @@ class Worker:
         return res
 
     # ---- upload (8.3 step 10)
-    def upload_all(self, ctx, st):
+    def upload_all(self, ctx, st, second_round=True, only_missing=False):
+        """PUT the job's files, UPLOAD_THREADS at a time; files still not up get a slow second round, one at a time
+        (or, second_round=False, UploadIncomplete is raised for the caller to do it elsewhere). only_missing: files
+        that already have a key are left alone."""
         files = []
+        if only_missing:
+            st = {i: v for i, v in st.items() if "key" not in v}
+            if not st:
+                return
         for i, v in st.items():
             size = v["path"].stat().st_size
             if not 0 < size <= MAX_RESULT_BYTES:
@@ -3026,14 +3126,14 @@ class Worker:
         url_lock = threading.Lock()       # a 403 refresh replaces one entry; the other threads read theirs
         cancel = threading.Event()
 
-        def one(i, v):
-            # the same three tries, 403 refresh and ctx.check() between files as before; now UPLOAD_THREADS at a time
-            if cancel.is_set():
-                return
-            ctx.check()
+        failed = {}                       # index -> last error, after the parallel tries
+
+        def put(i, v, waits):
+            """PUT one file: a try, then one more after each wait in waits (403: fresh link first). -> None when it went
+            up, else the last error."""
             with url_lock:
                 entry = urls.get(i)
-            for attempt in range(1, 4):
+            for attempt in range(1, len(waits) + 2):
                 ok = False
                 try:
                     s, _ = http_request("PUT", entry["url"], headers=safe_upload_headers(entry.get("headers")),
@@ -3044,19 +3144,28 @@ class Worker:
                 except NetError as e:
                     err, refresh = str(e), False
                 if ok:
-                    break
+                    v["key"] = entry["key"]
+                    return None
                 self.log.event("upload", ctx.job_id, index=i, attempt=attempt, error=err)
-                if attempt == 3:
-                    raise JobFail("upload_failed", f"upload of line {i} failed: {err}"[:200], True, False)
-                if cancel.is_set():
-                    return
-                self.sleep(2 * attempt, ctx)
+                if attempt > len(waits) or cancel.is_set():
+                    return err
+                self.sleep(waits[attempt - 1], ctx)
                 if refresh:
                     refreshed = self.request_upload_urls(ctx, [f for f in files if f["index"] == i])
                     with url_lock:
                         urls.update(refreshed)
                         entry = urls.get(i)
-            v["key"] = entry["key"]
+            return err
+
+        def one(i, v):
+            # three tries, 403 refresh and ctx.check() between files as before; UPLOAD_THREADS at a time
+            if cancel.is_set():
+                return
+            ctx.check()
+            err = put(i, v, UPLOAD_WAITS)
+            if err is not None:
+                with url_lock:
+                    failed[i] = err
 
         pool = ThreadPoolExecutor(max_workers=UPLOAD_THREADS, thread_name_prefix="upload")
         futs = [pool.submit(one, i, v) for i, v in st.items()]
@@ -3073,6 +3182,20 @@ class Worker:
             pool.shutdown(wait=False, cancel_futures=True)
             raise
         pool.shutdown(wait=True)
+        if failed and not second_round:
+            raise UploadIncomplete(sorted(failed))
+        if failed:
+            # A dropped connection among the parallel PUTs ("Connection reset by peer"; rented boxes in Vietnam had it
+            # several times an hour on 2026-12-13) used to fail the whole job, so every clip it had made was made
+            # again by someone else. The files that did not go up get a second round, one at a time, with longer
+            # waits; only if that fails too does the job fail.
+            self.log.event("upload", ctx.job_id, retry_one_at_a_time=len(failed))
+            for i in sorted(failed):
+                ctx.check()
+                self.sleep(UPLOAD_SERIAL_WAITS[0], ctx)
+                err = put(i, st[i], UPLOAD_SERIAL_WAITS[1:])
+                if err is not None:
+                    raise JobFail("upload_failed", f"upload of line {i} failed: {err}"[:200], True, False)
         self.log.event("upload", ctx.job_id, files=len(files), bytes=sum(v["bytes"] for v in st.values()),
                        seconds=round(time.time() - t0, 1), threads=UPLOAD_THREADS)
 
