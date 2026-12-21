@@ -17,7 +17,7 @@ from rich.live import Live
 from rich.markup import escape
 
 from . import (APP_NAME, __version__, addons, board, firstrun, identity, wowtext, locking, control as control_mod, enroll as enroll_mod, idle, paths, service, setup,
-               stats, tray as tray_mod, uninstall, update)
+               rejoin as rejoin_mod, stats, tray as tray_mod, uninstall, update)
 from .keys import KeyReader, drain
 from .runner import WorkerGroup, install_close_handlers
 from .settings import Settings, in_pause_window, parse_hhmm
@@ -418,6 +418,8 @@ def start_now(console, install, settings, flow=None, keep=None, respect_pause=Fa
     # Set when the worker should run again but the last one is still on its way out (it hands its job back first, which
     # takes a few seconds). start() refuses while it runs, so the start waits here until it has gone.
     want_start = False
+    rejoiner = make_rejoiner(install)              # a key the site turned off: join again (rejoin.py)
+    key_memo = {}
     try:
         monitor = stats.GpuMonitor()
         with KeyReader() as keys, Live(console=console, screen=VT["on"], auto_refresh=False) as live:
@@ -430,6 +432,16 @@ def start_now(console, install, settings, flow=None, keep=None, respect_pause=Fa
                         and not follow.get("draining") and ctl.drain_reason is None:
                     observe_gates(runner, gates)           # a worker that died while the other runs starts again
                     revive_members(runner, gates, ctl)
+                rejoin_mod.note_running(install, runner, key_memo)
+                if not paused and not watching:
+                    rejoiner.step(runner)
+                if rejoiner.take_rejoined():
+                    gates.release_all()
+                    clear_latches(runner, install)
+                    if runner.running:
+                        runner.start(only=[r for r in runner.active if not r.running])
+                    else:
+                        want_start = True
                 if time.time() - last_gpu > 2:
                     gpu, last_gpu = monitor.read(), time.time()
                 state = "paused" if paused else ("stopped" if not runner.running and not watching else "idle")
@@ -441,6 +453,8 @@ def start_now(console, install, settings, flow=None, keep=None, respect_pause=Fa
                     view["stop_note"] = BUSY_SENTENCE
                 if state == "stopped" and (_group_exit_code(runner) == LATCH_CODE or latched_now(runner, gates)):
                     view["stop_note"] = BROKEN_SENTENCE
+                if state == "stopped" and rejoiner.sentence():
+                    view["stop_note"] = rejoiner.sentence()
                 view["paused_until"] = control_mod.until_label(paused_until) if paused and paused_until else None
                 # Redraw only every 5 s or when something changed: a 4/s full-screen redraw flickered (owner 2026-11-11).
                 resized = console.size != last_size
@@ -480,6 +494,8 @@ def start_now(console, install, settings, flow=None, keep=None, respect_pause=Fa
                         want_start = True
                     else:
                         choosing = True                                       # next key picks how long
+                elif k == "j" and not runner.running and not watching and rejoiner.state is not None:
+                    rejoiner.step(runner, force=True)                       # the person chose: join again with a new key
                 elif k in ("s", "m"):
                     result = "exit" if k == "s" else "menu"
                     break
@@ -1371,6 +1387,47 @@ def enroll_second_worker(install):
         pass
 
 
+def _enroll_env(install):
+    """setup.Env for joining the queue from a running app (no downloads): the same enrolment setup does."""
+    api, host = paths.api_base(), socket.gethostname()
+
+    def do_enroll(machine_name=None):
+        gpu = stats.gpu_reading() or {}
+        return enroll_mod.enroll(api, machine_name or host, gpu.get("name", "unknown"), gpu.get("mem_total_mib", 0),
+                                 ("windows" if platform.system() == "Windows" else "linux"), worker_version(install))
+    return setup.Env(install, paths.resource_dir(), run=setup.real_run, enroll=do_enroll,
+                     api_base=(api if os.environ.get("SPEAKSTONE_API_BASE") else ""), machine_name=host)
+
+
+def rejoin_first(install):
+    """The first worker's key was refused (rejoin.py): join the queue again, keep the name the person chose when the
+    site lets the new worker have it, and pair a second worker with the new first. -> the new label."""
+    old_label = identity.label_of(install)
+    setup.step_enroll(_enroll_env(install))
+    api = paths.api_base()
+    identity.carry_name(install, api, old_label, "")      # best effort; "Worker N" names are never carried
+    identity.refresh(install, api, force=True)
+    try:
+        identity.pair_second(install, api)
+    except Exception:
+        pass
+    return identity.label_of(install)
+
+
+def rejoin_second(install):
+    setup.enroll_second(_enroll_env(install))
+    try:
+        identity.pair_second(install, paths.api_base())
+    except Exception:
+        pass
+    return ""
+
+
+def make_rejoiner(install, log=None):
+    return rejoin_mod.Rejoiner(install, paths.api_base(), rejoin_first, rejoin_second, text_key=setup.text_key,
+                               log=log or (lambda text: log_background_error(install, text)))
+
+
 def pair_workers_soon(install):
     """At start, in the background: a second worker set up before 1.2.33 (or whose first got a new key) is linked to
     the first. Silent; identity.pair_second asks the site only when it has not already said yes."""
@@ -2242,6 +2299,8 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
         runner.shutdown_fast()
     install_close_handlers(on_close)
     gate = RestartGates()
+    rejoiner = make_rejoiner(install, log)        # a key the site turned off after 30 idle days: join again (rejoin.py)
+    key_memo = {}
     follow = {"looked": time.time()}
     tray = tray_start(__version__, tray_state_reader(control, st, install), make_tray_actions(install, control, st, flow),
                       paths.assets_dir() / "icon.png", log)
@@ -2268,6 +2327,12 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
                     runner.clear_drain()
                     control.drain_reason = None
                 if lines_on:
+                    rejoin_mod.note_running(install, runner, key_memo)
+                    if not control.paused:
+                        rejoiner.step(runner)
+                    if rejoiner.take_rejoined():            # a new key: the 30-minute wait after "key refused" is over
+                        gate.release_all()
+                        clear_latches(runner, install)
                     background_tick(runner, st, gate=gate, control=control)    # first: claim at once when the rules allow
                 else:                                   # Settings [G] off: finish a job in hand, take no new one
                     lines_off_tick(runner, control)
@@ -2288,7 +2353,9 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
                                                             control.paused, drain=control.drain_reason,
                                                             until=control.paused_until, foreign=foreign, lines=lines_now,
                                                             idle_reason=reason_now,
-                                                            broken=BROKEN_SENTENCE if latched_now(runner, gate) else None)
+                                                            broken=BROKEN_SENTENCE if latched_now(runner, gate) else
+                                                            (rejoin_mod.REFUSED_TRAY if rejoiner.state in ("refused", "failed")
+                                                             else None))
             except Exception as e:                  # one odd tick must not end the service
                 log(f"tick failed: {type(e).__name__}: {e}")
             time.sleep(5)
