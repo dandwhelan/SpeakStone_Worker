@@ -10,6 +10,9 @@ It claims a job from the site, fetches the voice sample clips (cached by sha256)
 format indextts2_worker.py already reads, runs indextts2_worker.py UNCHANGED as a subprocess, uploads the clips with
 presigned URLs and posts the result manifest. Python >= 3.10, standard library only. It imports no torch / numpy.
 
+Two workers on one graphics card: give the second "pair_with" (or SSW_PAIR_WITH) = the first's config file, or
+SSW_FIRST_WORKER_KEY = the first's key, and the website shows the two as one helper.
+
 Privacy: the worker key is never logged or printed (sswk_ + last 4 only); the text of a line is never logged.
 Exit codes: 0 stopped, 2 config error, 3 key refused (401), 4 protocol refused (426), 5 model dir missing,
 6 another worker is already running with this key (config file) on this PC.
@@ -130,6 +133,13 @@ BUSY_MESSAGE = "Another SpeakStone Worker is already running with this key on th
 MAX_REFS_PER_JOB = 40                    # 8 until 1.2.8; a chunk mixes many voices and 8 closed most jobs under 20 lines
 UPDATE_FILE = "UPDATE_REQUIRED"          # written when the site says this version is too old for new work: the app updates now
 DRAIN_FILE = "STOP_AFTER_JOB"           # finish the job in hand, claim no more, exit (see Worker.drain_requested)
+# Linking a second worker to the first (Worker.pair_with_first). The same waits as the app's identity.PAIR_WAITS.
+PAIR_WAITS = (60, 300, 1800, 7200)       # seconds between tries when the site could not be reached
+PAIR_FILE = "paired_with.json"           # in the work folder: a fingerprint of the pair already made, never a key
+PAIR_CODE_RE = re.compile(r"^[a-z_]{1,40}$")    # the site's short refusal code, the only part of an answer logged
+PAIR_HINTS = {"tier_mismatch": "both keys must be marked the same kind by the owner, both public or both rented",
+              "not_found": "the site has no live worker with the first key",
+              "chained": "one of the two is already paired the other way round"}
 
 
 # ----------------------------------------------------------------------------------------------- exceptions
@@ -718,6 +728,8 @@ class Config:
         self.yield_lock = ""            # path of another program's GPU lock
         self.synth_script = ""          # test-only override of indextts2_worker.py (SSW_SYNTH_SCRIPT)
         self.engine_keep = True         # keep the engine loaded between jobs (SSW_ENGINE_KEEP=0: one process per job)
+        self.pair_with = ""             # config file of the first worker on this card (SSW_PAIR_WITH)
+        self.first_worker_key = ""      # or that worker's key, environment only (SSW_FIRST_WORKER_KEY): containers
 
 
 def load_config(path=None, env=None, require_key=True):
@@ -749,6 +761,8 @@ def load_config(path=None, env=None, require_key=True):
     c.worker_key = str(pick("worker_key", "SSW_WORKER_KEY", "") or "")
     c.vercel_bypass = str(pick("vercel_bypass", "SSW_VERCEL_BYPASS", "") or "").strip()
     c.yield_lock = str(pick("yield_lock", "SSW_YIELD_LOCK", "") or "").strip()
+    c.pair_with = str(pick("pair_with", "SSW_PAIR_WITH", "") or "").strip()
+    c.first_worker_key = str(env.get("SSW_FIRST_WORKER_KEY") or "").strip()     # never read from a file
     c.work_dir = Path(str(pick("work_dir", "SSW_WORK_DIR", str(cdir / "work")))).expanduser().resolve()
     name = str(pick("machine_name", "SSW_MACHINE_NAME", "") or socket.gethostname().lower()).strip()
     c.machine_name = name[:64] or "worker"
@@ -2028,6 +2042,7 @@ class Worker:
         self.soft_backoff = Backoff()    # failures that are the site, the network or the card's capacity: a wait, no count
         self.idle_delay = IDLE_BASE_SECONDS
         self.sleep_impl = self._real_sleep       # tests replace this
+        self.pair_wait = self.stop_event.wait    # tests replace this; True once a stop is asked for
         self.model_hash = ""
         self.revision = ""
         self.session_started = utc_iso()
@@ -2426,6 +2441,73 @@ class Worker:
             self.presence()
             self.sleep(VRAM_POLL_SECONDS)
 
+    # ---- two workers on one card
+    def start_pairing(self):
+        """When told which worker is the first on this card, ask the site to show the two as one helper. On its own
+        daemon thread: it is only how the network page looks, so it must never delay, stop or crash the work. Never
+        guessed: two cards in one machine are two helpers, and a wrong pair merges them in public."""
+        if getattr(self.cfg, "pair_with", "") or getattr(self.cfg, "first_worker_key", ""):
+            threading.Thread(target=self.pair_with_first, name="pair", daemon=True).start()
+
+    def first_key(self):
+        """-> (the first worker's key, "") or ("", why there is none). `why` never holds a key or the file's text."""
+        key = getattr(self.cfg, "first_worker_key", "")
+        if not key:
+            try:
+                data = json.loads(Path(self.cfg.pair_with).expanduser().read_text(encoding="utf-8"))
+                key = str(data.get("worker_key") or "").strip()
+            except Exception as e:
+                return "", f"cannot read the pair_with config file ({type(e).__name__})"
+        return (key, "") if KEY_RE.match(key) else ("", "no valid worker key for the first worker")
+
+    def pair_with_first(self):
+        """Ask until the site answers, then log the one outcome. Never raises."""
+        try:
+            state, info = self._pair_with_first()
+        except Exception as e:          # the type only: a message could quote what was sent
+            state, info = "failed", {"error": type(e).__name__}
+        if state != "stopped":
+            self.log.event("pair", None, state=state, **info)
+
+    def _pair_with_first(self):
+        first, why = self.first_key()
+        if not first:
+            return "ignored", {"reason": why}
+        if first == self.cfg.worker_key:        # one setting given to every worker reaches the first one too
+            return "ignored", {"reason": "the first worker's key is this worker's own"}
+        # The answer is remembered so that a restart does not ask again (each ask costs the site's database). Both
+        # keys and the site are in the fingerprint: a new key on either side is a new worker row, not yet paired.
+        mark = hashlib.sha256("\0".join((self.cfg.api_base, self.cfg.worker_key, first)).encode("utf-8")).hexdigest()
+        marker = self.work / PAIR_FILE
+        try:
+            if json.loads(marker.read_text(encoding="utf-8")).get("pair") == mark:
+                return "already_paired", {}
+        except Exception:
+            pass                                # none yet, or damaged: ask
+        for wait in (*PAIR_WAITS, None):
+            if self.stop_event.is_set():
+                return "stopped", {}
+            try:
+                status, data = self.api.post("pair", {"first_key": first})
+                break
+            except NetError as e:               # no connection, 429 or 5xx: the only answers worth another try
+                if wait is None:
+                    return "unreachable", {"error": str(e)}
+                if self.pair_wait(max(wait, e.retry_after or 0)):
+                    return "stopped", {}
+            except ExitRun as e:                # this worker's own loop meets the same answer and stops itself
+                return "refused", {"reason": str(e)}
+        paired_to = data.get("paired_to")
+        if status != 200 or not isinstance(paired_to, str) or not paired_to:
+            code = str(data.get("code") or "")
+            code = code if PAIR_CODE_RE.match(code) else None
+            return "refused", {"status": status, "code": code, "hint": PAIR_HINTS.get(code)}
+        try:
+            atomic_write_json(marker, {"pair": mark})
+        except OSError:
+            pass                                # asking again next start is harmless
+        return "paired", {"first_worker": paired_to if UUID_RE.match(paired_to) else None}
+
     # ---- main loop
     def lock_path(self):
         p = getattr(self.cfg, "path", None)
@@ -2465,6 +2547,7 @@ class Worker:
     def _run(self):
         try:
             self.startup()
+            self.start_pairing()
             cycles = 0
             while True:
                 if self.stop_requested():
@@ -3003,12 +3086,12 @@ class Worker:
         # IDX2_USE_ACCEL is removed as well. The accel engine skips beam search and repetition_penalty, so a site job
         # would be made differently from what its manifest reports.
         for k in ("IDX2_NUM_BEAMS", "IDX2_BEAMS_BY_EMOTION", "IDX2_USE_ACCEL", "SSW_WORKER_KEY", "WORKER_KEY",
-                  "SSW_VERCEL_BYPASS"):
+                  "SSW_VERCEL_BYPASS", "SSW_FIRST_WORKER_KEY"):
             env.pop(k, None)
-        key = self.cfg.worker_key
-        if key:                                  # no variable of any name may carry the key (or a config path that holds it)
-            for k in [k for k, v in env.items() if v and key in v]:
-                env.pop(k, None)
+        for key in (self.cfg.worker_key, getattr(self.cfg, "first_worker_key", "")):
+            if key:                          # no variable of any name may carry a key (or a config path that holds it)
+                for k in [k for k, v in env.items() if v and key in v]:
+                    env.pop(k, None)
         return env
 
     def run_synth(self, ctx):
@@ -3270,6 +3353,7 @@ def build_parser():
     ap.add_argument("--api-base", help="init: site URL")
     ap.add_argument("--work-dir", help="init: work folder")
     ap.add_argument("--machine-name", help="init: name shown to the owner")
+    ap.add_argument("--pair-with", help="init: config file of the first worker on the same graphics card")
     ap.add_argument("--ask-bypass", action="store_true",
                     help="init: also ask for a Vercel protection-bypass secret (preview deploys)")
     return ap
@@ -3288,7 +3372,9 @@ def cmd_init(args):
     if bypass and bypass.strip():
         data["vercel_bypass"] = bypass.strip()
     for k, v in (("api_base", args.api_base), ("model_dir", args.model_dir), ("work_dir", args.work_dir),
-                 ("machine_name", args.machine_name)):
+                 ("machine_name", args.machine_name),
+                 # in full: `run` may be started from another folder
+                 ("pair_with", str(Path(args.pair_with).expanduser().resolve()) if args.pair_with else None)):
         if v:
             data[k] = v
     write_config(path, data)

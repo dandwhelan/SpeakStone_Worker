@@ -1,6 +1,8 @@
 #!/bin/sh
 # Start the worker in a container. Needs only SSW_WORKER_KEY (the worker key from the owner).
 # Optional: SSW_MACHINE_NAME, SSW_API_BASE, SSW_DATA (a mounted disk for model files and work files).
+# A second container on the SAME graphics card: give it SSW_FIRST_WORKER_KEY (the first container's key) and its own
+# work folder, and the website shows the two as one helper. Not for containers on different cards.
 set -eu
 
 if [ -z "${SSW_WORKER_KEY:-}" ]; then

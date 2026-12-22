@@ -209,10 +209,34 @@ python net_worker.py init --model-dir D:\models\IndexTTS-2
 ```
 
 `init` asks for your worker key (typing is hidden) and saves the settings in a per-user config file with
-user-only permissions. Optional: `--machine-name`, `--work-dir`, `--api-base`.
+user-only permissions. Optional: `--machine-name`, `--work-dir`, `--api-base`, `--pair-with`.
 
 Settings can also come from environment variables, which override the file: `SSW_WORKER_KEY`, `SSW_API_BASE`,
-`SSW_WORK_DIR`, `SSW_MACHINE_NAME`, `INDEXTTS2_DIR`, `INDEXTTS2_PYTHON`, `SSW_NEED_FREE_MIB`, `SSW_YIELD_LOCK`.
+`SSW_WORK_DIR`, `SSW_MACHINE_NAME`, `INDEXTTS2_DIR`, `INDEXTTS2_PYTHON`, `SSW_NEED_FREE_MIB`, `SSW_YIELD_LOCK`,
+`SSW_PAIR_WITH` (`"pair_with"` in the file) and `SSW_FIRST_WORKER_KEY` (environment only).
+
+### Two workers on one card
+
+The app links its own two workers. If you start `net_worker.py` yourself, tell the second one which is the first,
+and the website shows the two as one helper, under the first's name. Each needs its own key, config file and work
+folder:
+
+```
+python net_worker.py init --config first.json --work-dir work1 --model-dir D:\models\IndexTTS-2
+python net_worker.py init --config second.json --work-dir work2 --model-dir D:\models\IndexTTS-2 --pair-with first.json
+python net_worker.py run --config first.json
+python net_worker.py run --config second.json
+```
+
+- The setting is `"pair_with"` in the second's config file, or `SSW_PAIR_WITH`: the path of the first's config file.
+  Where the first has no config file with its key in it (containers, keys given in the environment), give the second
+  `SSW_FIRST_WORKER_KEY`, the first's key, instead. It wins over `pair_with`.
+- **Only for workers that share one card.** Do not set it for workers on different cards, even in one machine: they
+  would be merged into one helper on the public pages. Nothing is guessed, and leaving the setting out later does
+  not unlink a pair.
+- Both keys must be the same kind. If only one has been marked as rented, the log says `code=tier_mismatch`.
+- The outcome is one `pair` line in the log. A refusal does not stop the worker. Once paired, it does not ask again
+  until a key changes (delete `paired_with.json` in the second's work folder to make it ask).
 
 ### Sharing the GPU with another program
 
