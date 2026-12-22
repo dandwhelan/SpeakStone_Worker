@@ -289,6 +289,9 @@ def time_left(queue, words_hour_est, lines_hour):
     return None
 
 
+JOB_KEYS = ("making", "job", "job_lines", "job_started", "avg_job_seconds", "idle_reason")
+
+
 def merge_summaries(parts):
     """Add several workers' board summaries into one."""
     if len(parts) == 1:
@@ -311,6 +314,9 @@ def merge_summaries(parts):
         best = max(making, key=lambda p: p["job_started"])
         out["job"], out["job_lines"], out["job_started"] = best["job"], best["job_lines"], best["job_started"]
         out["dl_job"] = best.get("dl_job", 0)
+    # Each worker's own job, in worker order: the totals above can only carry one, so the board showed a single job
+    # while both workers were busy (owner, 2026-12-22).
+    out["jobs"] = [{k: p.get(k) for k in JOB_KEYS} for p in parts]
     return out
 
 

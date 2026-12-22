@@ -125,6 +125,26 @@ def online_text(q):
     return t
 
 
+def job_text(j, gpu_util):
+    """One worker's part of "Now making": its job and how far it is, or that it has none."""
+    t = Text()
+    if not (j.get("making") and j.get("job")):
+        # only seen beside a worker that is busy, so a short word is enough; the reasons that need the owner are said
+        t.append(WAIT_TEXT.get(j.get("idle_reason"), "No job right now"), style=DIM)
+        return t
+    t.append(f"Job {j['job'][:8]}", style=BIG)
+    total = j.get("job_lines", 0)
+    if total == 0 and gpu_util < 10:
+        t.append(" - Getting ready: first job loads the voice engine (a minute or two)", style=PARCH)
+        return t
+    done = j.get("job_done")
+    t.append(f" - {f'{done} of {total}' if done is not None else total} lines ", style=PARCH)
+    t.append("[", style=DIM)
+    t.append_text(bar(j.get("job_pct", 0.0), 19))
+    t.append(f"] {round(j.get('job_pct', 0.0) * 100)}%", style=DIM)
+    return t
+
+
 def render_board(s):
     """`s` is the board state dict built by cli.board_state(). Returns a Layout."""
     since = s.get("since_label") or "this session"
@@ -169,6 +189,7 @@ def render_board(s):
     mid.split_row(Layout(_panel(ql, "QUEUE / TIME LEFT")), Layout(_panel(gt, "GPU HEALTH")))
 
     now = Text()
+    now_rows = 1
     state = s.get("state", "idle")
     if state == "paused":
         now.append("> ", style=GOLD)
@@ -176,17 +197,16 @@ def render_board(s):
         until = f" until {s['paused_until']}" if s.get("paused_until") else ""
         now.append(f"{until} - the current job was given back. Press [P] to carry on.", style=DIM)
     elif s.get("making") and s.get("job"):
-        now.append("> ", style=GOLD)
-        now.append(f"Job {s['job'][:8]}", style=BIG)
-        if s.get("job_lines", 0) == 0 and (g or {}).get("util_pct", 0) < 10:
-            now.append(" - Getting ready: first job loads the voice engine (a minute or two)", style=PARCH)
-        else:
-            done = s.get("job_done")
-            count = f"{done} of {s.get('job_lines', 0)}" if done is not None else f"{s.get('job_lines', 0)}"
-            now.append(f" - {count} lines ", style=PARCH)
-            now.append("[", style=DIM)
-            now.append_text(bar(s.get("job_pct", 0.0), 19))
-            now.append(f"] {round(s.get('job_pct', 0.0) * 100)}%", style=DIM)
+        jobs = s.get("jobs") or [s]
+        if len(jobs) > 1:                       # one row each: a long reason is cut, not wrapped over the other's row
+            now.no_wrap, now.overflow = True, "ellipsis"
+        for i, j in enumerate(jobs, 1):
+            if i > 1:
+                now.append("\n")
+            now.append(f"> Worker {i}  " if len(jobs) > 1 else "> ", style=GOLD)
+            # with two, a busy card says nothing about which of them is still loading its engine
+            now.append_text(job_text(j, (g or {}).get("util_pct", 0) if len(jobs) == 1 else 0))
+        now_rows = len(jobs)
     else:
         now.append("> ", style=GOLD)
         now.append(WAIT_TEXT.get(s.get("idle_reason"), "Waiting for work...") if state != "stopped"
@@ -230,8 +250,8 @@ def render_board(s):
                     style=AMBER if job_mb > 200 else DIM)           # one job fetching 200 MB+ means files are re-downloaded
 
     root = Layout(name="root")
-    root.split_column(top, mid, Layout(_panel(now, "NOW MAKING"), name="now", size=3),
-                      Layout(_panel(ev, "RECENT EVENTS"), name="events", minimum_size=7),
+    root.split_column(top, mid, Layout(_panel(now, "NOW MAKING"), name="now", size=2 + now_rows),
+                      Layout(_panel(ev, "RECENT EVENTS"), name="events", minimum_size=8 - now_rows),
                       Layout(foot, name="foot", size=3 if (s.get("watching") or s.get("pause_choice")) else 2))
     return root
 

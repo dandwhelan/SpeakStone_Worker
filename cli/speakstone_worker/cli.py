@@ -331,21 +331,27 @@ def board_state(install, queue, gpu, state, started, now=None, events=None, work
     s["queue"], s["gpu"], s["state"], s["update"], s["label"] = queue, gpu, state, update_version, label
     s["time_left"] = stats.time_left(queue, s["words_hour"], s["lines_hour"])
     s["since_label"] = time.strftime("%H:%M", time.localtime(s["first_today"] or started))
-    if s["making"]:
-        # Count the lines that are made, do not guess from the clock: the guess sat at "95%" for ten minutes on a job
-        # that was two thirds done because something else was sharing the card (owner, 2026-11-14). The clock is only
-        # used while the first line is not out yet (the engine is loading), and then it stops short of the first line.
-        done = lines_made(install, s.get("job"))
-        s["job_done"] = done
-        total = s.get("job_lines") or 0
-        if done and total:
-            s["job_pct"] = min(1.0, done / total)
-        else:
-            guess = (now - s["job_started"]) / max(1.0, s["avg_job_seconds"])
-            s["job_pct"] = min(guess, (0.5 / total) if total else 0.05)
+    for j in (s, *s.get("jobs", ())):
+        if j["making"]:
+            add_progress(install, j, now)
     if state == "paused":
         s["making"] = False
     return s
+
+
+def add_progress(install, s, now):
+    """Fill in how far the job in `s` (the board's state, or one worker's entry in its "jobs") has got."""
+    # Count the lines that are made, do not guess from the clock: the guess sat at "95%" for ten minutes on a job
+    # that was two thirds done because something else was sharing the card (owner, 2026-11-14). The clock is only
+    # used while the first line is not out yet (the engine is loading), and then it stops short of the first line.
+    done = lines_made(install, s.get("job"))
+    s["job_done"] = done
+    total = s.get("job_lines") or 0
+    if done and total:
+        s["job_pct"] = min(1.0, done / total)
+    else:
+        guess = (now - s["job_started"]) / max(1.0, s["avg_job_seconds"])
+        s["job_pct"] = min(guess, (0.5 / total) if total else 0.05)
 
 
 def lines_made(install, job):
