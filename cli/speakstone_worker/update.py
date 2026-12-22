@@ -336,24 +336,23 @@ def relaunch_command(exe, args, platform=None, environ=None):
 
 def _spawn_detached(cmd, popen=subprocess.Popen):
     env = _child_env()
-    # Input is a pipe nobody writes to, NOT "nothing": the hidden console host (conhost --headless) reads its input in
-    # a tight loop when that input is the null device and burns a whole processor core for as long as the service
-    # runs. Every service restarted by an update did that until 1.2.12 (measured 2026-11-14: 85 to 92% of one core
-    # with the null device, 0% with a pipe, also after the pipe's other end has closed).
-    quiet = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    kw = dict(env=env, **quiet)
     if sys.platform == "win32":
+        # The hidden console host (conhost --headless) gets no input or output from us at all, the way the Scheduled
+        # Task starts it. With the null device as input it burned a whole processor core (until 1.2.12) or does not
+        # start; with a pipe it ends as soon as the pipe's other end closes, which is when this old program leaves:
+        # the service was gone after every update until somebody started it (reproduced 2026-12-22).
+        kw = dict(env=env)
         base = 0x00000008 | 0x00000200                      # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         if "--headless" not in cmd:
             base = 0x00000010 | 0x00000200                  # a menu run gets its own console window
             # ... and must write to THAT window. Until 1.2.4 its output was sent nowhere, so after an update the
             # restarted program was an empty black window (it was running, but drew to nothing).
-            kw = dict(env=env)
         try:                                                # leave the Task Scheduler's job, if it allows that
             return popen(cmd, creationflags=base | 0x01000000, **kw)
         except OSError:
             return popen(cmd, creationflags=base, **kw)
-    return popen(cmd, start_new_session=True, **kw)
+    quiet = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return popen(cmd, start_new_session=True, env=env, **quiet)
 
 
 HEALED_ENV = "SSW_HEALED"          # set on the process that replaces a service whose console host was spinning

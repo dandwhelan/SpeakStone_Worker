@@ -25,7 +25,7 @@ def release_json(tag="v1.3.0", names=("SpeakStoneWorker-windows.exe", "SpeakSton
 
 # ------------------------------------------------------------------ version and asset choice
 def test_version_is_shown_and_bumped():
-    assert __version__ == "1.2.47"
+    assert __version__ == "1.2.48"
     assert f"{APP_NAME} {__version__}" in board.menu_screen().plain
     assert cli.window_title() == f"{APP_NAME} {__version__}"
     assert "Update now" in board.menu_screen(False, "1.3.0").plain
@@ -1139,7 +1139,6 @@ def test_an_old_copy_still_running_does_not_block_the_next_swap_or_install(tmp_p
 
 def test_a_restarted_menu_window_keeps_its_output(monkeypatch):
     """After an update the menu window came back empty and black: its output had been sent nowhere (1.2.5)."""
-    import subprocess
     monkeypatch.setattr(update.sys, "platform", "win32")
     calls = []
     update._spawn_detached(["C:/x/SpeakStoneWorker.exe", "--start"], popen=lambda cmd, **kw: calls.append(kw))
@@ -1147,9 +1146,36 @@ def test_a_restarted_menu_window_keeps_its_output(monkeypatch):
     calls.clear()
     update._spawn_detached(["conhost.exe", "--headless", "C:/x/SpeakStoneWorker.exe", "--background"],
                            popen=lambda cmd, **kw: calls.append(kw))
-    assert calls[0]["stdout"] == subprocess.DEVNULL and calls[0]["creationflags"] & 0x08
-    # input must be a pipe, never the null device: the hidden console host spins a core on the null device
-    assert calls[0]["stdin"] == subprocess.PIPE
+    # no input or output from us: the hidden console host spins a core on the null device and ends with our pipe
+    assert not {"stdin", "stdout", "stderr"} & set(calls[0]) and calls[0]["creationflags"] & 0x08
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' hidden console host")
+def test_the_restarted_service_outlives_the_old_one(tmp_path):
+    """After an update the new service ended together with the old one, so the PC made no lines until somebody started
+    it (every update on the owner's PC, 2026-11-28 to 2026-12-22). Real processes: the old one starts the new one and
+    leaves; the new one must still be there afterwards."""
+    import subprocess
+    old_gone, done = tmp_path / "old_gone", tmp_path / "done"
+    new = tmp_path / "new.py"
+    new.write_text("import pathlib, sys, time\n"
+                   "end = time.time() + 30\n"
+                   "while not pathlib.Path(sys.argv[1]).exists() and time.time() < end: time.sleep(0.1)\n"
+                   "time.sleep(2)\n"
+                   "pathlib.Path(sys.argv[2]).write_text('still here')\n", encoding="utf-8")
+    old = tmp_path / "old.py"
+    old.write_text("import sys\n"
+                   "from speakstone_worker import service, update\n"
+                   "program, args = service.windowless(sys.executable, sys.argv[1:])\n"
+                   "update._spawn_detached([program, *args])\n", encoding="utf-8")
+    cli = str(Path(update.__file__).resolve().parents[1])
+    subprocess.run([sys.executable, str(old), str(new), str(old_gone), str(done)], check=True, timeout=60,
+                   env={**os.environ, "PYTHONPATH": cli})
+    old_gone.write_text("")
+    end = time.time() + 30
+    while not done.exists() and time.time() < end:
+        time.sleep(0.2)
+    assert done.exists(), "the new service ended when the old one left"
 
 
 def test_attach_console_repairs_output_sent_nowhere():
