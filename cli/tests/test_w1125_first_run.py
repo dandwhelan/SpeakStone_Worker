@@ -286,6 +286,35 @@ def test_pairing_is_quiet_when_it_cannot(tmp_path):
     assert "paired_to" not in json.loads((tmp_path / "enrolled_2.json").read_text())
 
 
+def test_pairing_is_tried_again_only_when_the_site_could_not_be_reached(tmp_path):
+    import urllib.error
+    _two_workers(tmp_path)
+
+    def run(answers):
+        answers, slept, logged = list(answers), [], []
+
+        def attempt(install, base):
+            return identity.try_pair(install, base, opener=answers.pop(0))
+        state = identity.keep_pairing(tmp_path, "https://s.test", log=logged.append, sleep=slept.append, attempt=attempt)
+        return state, slept, logged, answers
+    down = _PairOpener(error=OSError("down"))
+    busy = _PairOpener(error=urllib.error.HTTPError("https://s.test", 503, "busy", {}, None))
+    chained = _PairOpener(error=urllib.error.HTTPError("https://s.test", 409, "chained", {}, None))
+    state, slept, logged, _ = run([chained, down])
+    assert state == "refused" and slept == [] and len(logged) == 1 and "HTTP 409" in logged[0]
+    state, slept, logged, _ = run([down] * 5)
+    assert state == "unreachable" and slept == list(identity.PAIR_WAITS) and len(logged) == 1
+    assert FIRST_KEY not in logged[0] and SECOND_KEY not in logged[0]
+    state, slept, logged, left = run([down, busy, _PairOpener({"paired_to": "w-first"}), down])
+    assert state == "paired" and slept == [60, 300] and logged == [] and len(left) == 1
+
+
+def test_a_pc_with_one_worker_neither_waits_nor_logs(tmp_path):
+    logged = []
+    assert identity.keep_pairing(tmp_path, "https://s.test", log=logged.append, sleep=logged.append) == "none"
+    assert logged == []
+
+
 def test_one_worker_only_never_asks(tmp_path):
     (tmp_path / "worker_config.json").write_text(json.dumps({"worker_key": FIRST_KEY}))
     op = _PairOpener({"paired_to": "x"})

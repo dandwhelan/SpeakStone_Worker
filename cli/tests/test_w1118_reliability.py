@@ -63,8 +63,9 @@ def test_site_faults_between_engine_faults_do_not_reset_or_add(tmp_path, monkeyp
 
 
 # ---- 2. out of memory
-def oom_worker(tmp_path, monkeypatch, oom_runs):
-    """A worker whose engine runs write 'CUDA out of memory' to the job log (and make nothing) for the first oom_runs."""
+def oom_worker(tmp_path, monkeypatch, oom_runs,
+               text=b"torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB\n"):
+    """A worker whose engine runs write `text` to the job log (and make nothing) for the first oom_runs."""
     w, _ = make_worker(tmp_path, monkeypatch, FakeApi())
     calls = {"run": 0, "vram": 0}
     real = w.run_synth
@@ -73,7 +74,7 @@ def oom_worker(tmp_path, monkeypatch, oom_runs):
         calls["run"] += 1
         if calls["run"] <= oom_runs:
             with open(ctx.dir / "worker.log", "ab") as f:
-                f.write(b"torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB\n")
+                f.write(text)
             return 1
         return real(ctx)
     w.run_synth = run_synth
@@ -104,6 +105,31 @@ def test_oom_twice_releases_the_job_and_does_not_count(tmp_path, monkeypatch, pu
         assert getattr(w, "_failed_jobs", 0) == 0 and not (w.work / nw.BROKEN_FILE).exists()
         assert calls["vram"] == 8 and min(waits) >= nw.GPU_FATAL_WAIT_SECONDS
         assert not (w.jobs_dir / JOB1).exists()
+    finally:
+        w.engine_shutdown("test")
+
+
+def test_what_the_engine_really_prints_when_memory_runs_out_is_an_oom(tmp_path, monkeypatch, puts):
+    """indextts2_worker prints the error and then "GPU state is unsafe" for every fatal card error. The test above wrote
+    only the first, so it missed that the second was looked at first and the job failed as gpu_fatal (1.2.46)."""
+    w, calls = oom_worker(tmp_path, monkeypatch, 1, text=(
+        b"[Error] Failed a.ogg: CUDA out of memory. Tried to allocate 200.00 MiB\n"
+        b"[FATAL] GPU state is unsafe; stopping so the shard can resume in a fresh process.\n"))
+    try:
+        w.handle_job(job(JOB1))
+        assert calls["run"] == 2 and calls["vram"] == 1
+        assert "complete" in w.api.routes() and "fail" not in w.api.routes()
+    finally:
+        w.engine_shutdown("test")
+
+
+def test_an_unsafe_card_that_is_not_out_of_memory_still_fails_at_once(tmp_path, monkeypatch, puts):
+    w, calls = oom_worker(tmp_path, monkeypatch, 100, text=(
+        b"[Error] Failed a.ogg: CUDA error: device-side assert triggered\n[FATAL] GPU state is unsafe; stopping\n"))
+    w.sleep_impl = lambda s, ctx=None: None
+    try:
+        w.handle_job(job(JOB1))
+        assert [b["reason"] for r, b in w.api.calls if r == "fail"] == ["gpu_fatal"] and calls["run"] == 1
     finally:
         w.engine_shutdown("test")
 

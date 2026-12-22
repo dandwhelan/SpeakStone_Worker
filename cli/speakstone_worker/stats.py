@@ -247,19 +247,23 @@ def _seconds(v):
 def fetch_queue(api_base, opener=open_url, timeout=8):
     """Public figures from /api/network/stats. None when unreachable.
 
-    `online` is the site's own count of helpers seen in the last ten minutes, so two workers on one card are one, as on
-    the network page; `busy` is how many of those are making lines. Either is None when the site does not say."""
+    `online` is how many workers were seen in the last ten minutes and `busy` how many of them are making lines, two on
+    one card counting as two. A site from before 2026-12-22 only counts helpers (two on one card are one), and then
+    that is used. Either is None when the site does not say."""
     try:
         with opener(api_base.rstrip("/") + "/api/network/stats", timeout=timeout) as r:
             d = json.loads(r.read(2_000_000).decode("utf-8"))
         q = d.get("queue") or {}
         t = d.get("totals") or {}
         ws = d.get("workers")
+        online = t.get("workers_running", t.get("workers_active"))
+        busy = t.get("workers_working")
+        if busy is None and isinstance(ws, list):
+            busy = sum(1 for w in ws if isinstance(w, dict) and w.get("state") == "working")
         return {"queued_lines": _int(q.get("queued_lines")) + _int(q.get("in_progress_lines")),
                 "eta_seconds": _seconds(d.get("eta_seconds")),
-                "online": _int(t["workers_active"]) if t.get("workers_active") is not None else None,
-                "busy": sum(1 for w in ws if isinstance(w, dict) and w.get("state") == "working")
-                if isinstance(ws, list) else None}
+                "online": _int(online) if online is not None else None,
+                "busy": _int(busy) if busy is not None else None}
     except Exception:
         return None
 
@@ -285,6 +289,9 @@ def time_left(queue, words_hour_est, lines_hour):
     return None
 
 
+JOB_KEYS = ("making", "job", "job_lines", "job_started", "avg_job_seconds", "idle_reason")
+
+
 def merge_summaries(parts):
     """Add several workers' board summaries into one."""
     if len(parts) == 1:
@@ -307,6 +314,9 @@ def merge_summaries(parts):
         best = max(making, key=lambda p: p["job_started"])
         out["job"], out["job_lines"], out["job_started"] = best["job"], best["job_lines"], best["job_started"]
         out["dl_job"] = best.get("dl_job", 0)
+    # Each worker's own job, in worker order: the totals above can only carry one, so the board showed a single job
+    # while both workers were busy (owner, 2026-12-22).
+    out["jobs"] = [{k: p.get(k) for k in JOB_KEYS} for p in parts]
     return out
 
 

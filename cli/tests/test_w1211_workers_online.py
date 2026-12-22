@@ -44,6 +44,13 @@ def test_the_site_count_and_busy_workers_are_read():
     assert q == {"queued_lines": 100, "eta_seconds": 600, "online": 3, "busy": 2}
 
 
+def test_two_workers_on_one_card_count_as_two_when_the_site_says_so():
+    site = SITE | {"totals": SITE["totals"] | {"workers_running": 5, "workers_working": 4}}
+    q = stats.fetch_queue("https://x", opener=opener_for(site))
+    assert (q["online"], q["busy"]) == (5, 4)
+    assert board.online_text(q).plain == "5 workers, 4 busy"
+
+
 def test_an_older_site_without_totals_reads_as_unknown_not_none_online():
     q = stats.fetch_queue("https://x", opener=opener_for({"queue": {"queued_lines": 5}, "eta_seconds": None}))
     assert q["queued_lines"] == 5 and q["online"] is None and q["busy"] is None
