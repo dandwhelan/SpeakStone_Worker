@@ -1430,8 +1430,10 @@ def make_rejoiner(install, log=None):
 
 def pair_workers_soon(install):
     """At start, in the background: a second worker set up before 1.2.33 (or whose first got a new key) is linked to
-    the first. Silent; identity.pair_second asks the site only when it has not already said yes."""
-    threading.Thread(target=lambda: identity.pair_second(install, paths.api_base()), daemon=True).start()
+    the first. Nothing is shown; identity.keep_pairing asks the site only when it has not already said yes, tries again
+    when it cannot be reached, and leaves one line in background.log when it does not work out."""
+    threading.Thread(target=lambda: identity.keep_pairing(
+        install, paths.api_base(), log=lambda text: log_background_error(install, text)), daemon=True).start()
 
 
 # ---------------------------------------------------------------- background mode

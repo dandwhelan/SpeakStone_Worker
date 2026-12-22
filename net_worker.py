@@ -46,7 +46,7 @@ from pathlib import Path
 
 # ----------------------------------------------------------------------------------------------- constants
 PROTOCOL = 1
-WORKER_VERSION = "1.2.45"
+WORKER_VERSION = "1.2.46"
 RECIPE = "idx2-v1"
 ENGINE = "indextts2"
 DEFAULT_API_BASE = "https://speakstone.beanw.co.uk"
@@ -2753,7 +2753,10 @@ class Worker:
             todo = [i for i, v in st.items() if v["kind"] == "missing" or (v["kind"] == "held" and not v["final"])]
             if not todo:
                 break
-            if unsafe:
+            # The engine prints the "unsafe" line for every fatal card error, running out of memory among them, so the
+            # out-of-memory text decides. Until 1.2.46 "unsafe" was looked at first and the retry below never ran: a
+            # card too full for two workers cost each job an attempt, and could fail it for good.
+            if unsafe and not oom:
                 raise JobFail("gpu_fatal", "GPU state is unsafe", True, False)
             if oom:
                 # Out of memory: a fresh engine on a free card may do it. One retry of the lines still to make (it does

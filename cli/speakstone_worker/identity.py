@@ -256,15 +256,40 @@ def pair_second(install, base, opener=open_url, timeout=10.0, now=None):
     The second's key is the bearer and the first's goes in the body: holding both is the proof they are one PC.
     enrolled_2.json keeps the first's worker id once paired, so this asks again only when the first changes (a new
     key). Best effort: no second key, no connection or a refusal leaves things as they were. -> True when paired."""
+    return try_pair(install, base, opener, timeout, now)[0] == "paired"
+
+
+PAIR_WAITS = (60, 300, 1800, 7200)      # seconds between tries when the site could not be reached
+
+
+def keep_pairing(install, base, log=None, sleep=time.sleep, attempt=None):
+    """Pair at start, and try again when the site could not be reached: a service that starts before the network is up
+    asked once, in silence, and its two workers then showed as two helpers until the next restart. A refusal is final
+    (the same keys get the same answer). At most five requests per start. `log` gets one line when it does not work
+    out. -> the last state (see try_pair)."""
+    state, why = "none", ""
+    for wait in (*PAIR_WAITS, None):
+        state, why = (attempt or try_pair)(install, base)
+        if state != "unreachable" or wait is None:
+            break
+        sleep(wait)
+    if log and state in ("refused", "unreachable"):
+        log(f"the second worker could not be linked to the first on the website ({why}); it shows as a helper of its own")
+    return state
+
+
+def try_pair(install, base, opener=open_url, timeout=10.0, now=None):
+    """One pairing request (see pair_second). -> (state, why): "paired", "none" (nothing to pair), "refused" or
+    "unreachable" (worth another try). `why` never holds a key."""
     if not install:
-        return False
+        return "none", ""
     first_key, second_key = read_key(install), read_key(install, CONFIG_2)
     if not first_key or not second_key or first_key == second_key:
-        return False
+        return "none", ""
     first_id = str(cached(install).get("worker_id") or "")
     second = cached(install, ENROLLED_2)
     if first_id and str(second.get("paired_to") or "") == first_id:
-        return True
+        return "paired", ""
     req = urllib.request.Request(base.rstrip("/") + "/api/worker/pair", method="POST",
                                  data=json.dumps({"first_key": first_key}).encode("utf-8"),
                                  headers={"Authorization": f"Bearer {second_key}", "Accept": "application/json",
@@ -273,16 +298,23 @@ def pair_second(install, base, opener=open_url, timeout=10.0, now=None):
                                           "X-Worker-Protocol": "1"})
     try:
         with opener(req, timeout=timeout) as r:
-            if getattr(r, "status", 200) != 200:
-                return False
+            status = getattr(r, "status", 200)
+            if status != 200:
+                return _pair_problem(status)
             data = json.loads(r.read(10_000).decode("utf-8"))
-    except Exception:                                   # an older site (404), refused, unreachable: all the same here
-        return False
+    except urllib.error.HTTPError as e:
+        return _pair_problem(e.code)
+    except Exception as e:
+        return "unreachable", type(e).__name__
     paired_to = data.get("paired_to") if isinstance(data, dict) else None
     if not isinstance(paired_to, str) or not paired_to:
-        return False
+        return "refused", "an answer this version does not understand"
     d = dict(second)
     d.update({"paired_to": paired_to[:64], "paired_at": time.time() if now is None else now})
     d.pop("key", None)
     _write(install, ENROLLED_2, d)
-    return True
+    return "paired", ""
+
+
+def _pair_problem(status):
+    return ("unreachable" if status == 429 or status >= 500 else "refused"), f"HTTP {status}"

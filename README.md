@@ -55,7 +55,8 @@ closer to the game. Every helper makes that happen sooner.
    and run it. There is nothing to install by hand.
 2. The first start asks which of the three jobs you want (add-on updates, sending WoW text, lending your graphics
    card). Lending the card is only offered with an NVIDIA card of 8 GB or more; on a 16 GB card it suggests running
-   two workers, which show as one helper, under one name, on the network page and in the Hall of Fame. Then it sets up what you chose by itself: it downloads the voice engine and its files (about 18 GB of disk
+   two workers, which show as one helper, under one name, on the network page (its card says "2 workers") and in the
+   Hall of Fame. Then it sets up what you chose by itself: it downloads the voice engine and its files (about 18 GB of disk
    in all) and joins the queue. No account and no sign-up.
 3. That's it. It runs quietly in the background from then on, and the window shows what it is doing whenever you
    open it.
