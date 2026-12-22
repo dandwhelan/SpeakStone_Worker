@@ -234,6 +234,9 @@ def render_board(s):
         foot.append(" Pause for: ", style=GOLD)
         foot.append("[1] 15 minutes  [2] 1 hour  [3] 2 hours  [4] 4 hours  [5] until I resume  (any other key cancels)", style=PARCH)
         foot.append("\n")
+    elif s.get("workers_note") and not s.get("watching"):
+        foot.append(f" {s['workers_note']}", style=AMBER)
+        foot.append("\n")
     foot.append(" [P] ", style=GOLD)
     foot.append("resume" if state == "paused" else "pause", style=DIM)
     foot.append("   [S] ", style=GOLD)
@@ -252,7 +255,7 @@ def render_board(s):
     root = Layout(name="root")
     root.split_column(top, mid, Layout(_panel(now, "NOW MAKING"), name="now", size=2 + now_rows),
                       Layout(_panel(ev, "RECENT EVENTS"), name="events", minimum_size=8 - now_rows),
-                      Layout(foot, name="foot", size=3 if (s.get("watching") or s.get("pause_choice")) else 2))
+                      Layout(foot, name="foot", size=3 if (s.get("watching") or s.get("pause_choice") or s.get("workers_note")) else 2))
     return root
 
 
