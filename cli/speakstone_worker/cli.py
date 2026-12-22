@@ -16,7 +16,7 @@ from rich.console import Console
 from rich.live import Live
 from rich.markup import escape
 
-from . import (APP_NAME, __version__, addons, board, firstrun, identity, wowtext, locking, control as control_mod, enroll as enroll_mod, idle, paths, service, setup,
+from . import (APP_NAME, __version__, addons, board, firstrun, identity, wowtext, locking, oomguard, control as control_mod, enroll as enroll_mod, idle, paths, service, setup,
                rejoin as rejoin_mod, stats, tray as tray_mod, uninstall, update)
 from .keys import KeyReader, drain
 from .runner import WorkerGroup, install_close_handlers
@@ -425,6 +425,7 @@ def start_now(console, install, settings, flow=None, keep=None, respect_pause=Fa
     # takes a few seconds). start() refuses while it runs, so the start waits here until it has gone.
     want_start = False
     rejoiner = make_rejoiner(install)              # a key the site turned off: join again (rejoin.py)
+    guard = oomguard.Guard(install)                # two workers on a card without room for them: one (oomguard.py)
     key_memo = {}
     try:
         monitor = stats.GpuMonitor()
@@ -441,6 +442,7 @@ def start_now(console, install, settings, flow=None, keep=None, respect_pause=Fa
                 rejoin_mod.note_running(install, runner, key_memo)
                 if not paused and not watching:
                     rejoiner.step(runner)
+                    guard.step(runner, settings)
                 if rejoiner.take_rejoined():
                     gates.release_all()
                     clear_latches(runner, install)
@@ -455,6 +457,7 @@ def start_now(console, install, settings, flow=None, keep=None, respect_pause=Fa
                                    update_version=flow.version if flow else None, label=worker_label(install))
                 view["pause_choice"] = choosing
                 view["watching"] = watching
+                view["workers_note"] = oomguard.note(settings)
                 if state == "stopped" and _group_exit_code(runner) == 6:
                     view["stop_note"] = BUSY_SENTENCE
                 if state == "stopped" and (_group_exit_code(runner) == LATCH_CODE or latched_now(runner, gates)):
@@ -1176,6 +1179,8 @@ def settings_menu(console, install, st, flow=None, working=lambda: False):
         console.print(f"  [{board.GOLD}][4][/] Worker label: [bold]{escape(identity.describe(install))}[/]"
                       + (f" [{board.AMBER}]({identity.NAME_HINT})[/]" if identity.name_hidden(install) else ""))
         console.print(f"  [{board.GOLD}][5][/] Workers on this card: [bold]{st['workers']}[/]")
+        if st["workers"] == 1 and _setting(st, "workers_dropped_at", 0):
+            console.print(f"      [{board.AMBER}]{oomguard.NOTE}[/]")
         console.print(f"  [{board.GOLD}][6][/] Remove SpeakStone Worker from this PC (deletes every downloaded file)")
         console.print(f"  [{board.GOLD}][7][/] Update automatically: [bold]{'on' if st['auto_update'] else 'off'}[/]")
         console.print(f"  [{board.GOLD}][8][/] Start making lines when the app opens: "
@@ -1362,7 +1367,7 @@ def set_workers(console, install, st, gpu_reader=None, enroll_runner=None):
     """Flip between 1 and 2 workers on this card. Returns the sentence to show. 2 needs room on the card at this
     moment and a second key (kept for next time, even after switching back to 1)."""
     if st["workers"] == 2:
-        st["workers"] = 1
+        oomguard.chosen(st, 1)
         return "One worker on this card. The second one stops the next time you start."
     ok, why = setup.second_worker_allowed((gpu_reader or stats.gpu_reading)())
     if not ok:
@@ -1373,7 +1378,7 @@ def set_workers(console, install, st, gpu_reader=None, enroll_runner=None):
         (enroll_runner or enroll_second_worker)(install)
     except (setup.SetupError, enroll_mod.EnrollError) as e:
         return str(e)
-    st["workers"] = 2
+    oomguard.chosen(st, 2)
     return "Two workers on this card. It takes effect the next time you start."
 
 
@@ -2309,6 +2314,7 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
     gate = RestartGates()
     rejoiner = make_rejoiner(install, log)        # a key the site turned off after 30 idle days: join again (rejoin.py)
     key_memo = {}
+    guard = oomguard.Guard(install)               # two workers on a card without room for them: one (oomguard.py)
     follow = {"looked": time.time()}
     tray = tray_start(__version__, tray_state_reader(control, st, install), make_tray_actions(install, control, st, flow),
                       paths.assets_dir() / "icon.png", log)
@@ -2326,6 +2332,10 @@ def _background(install, st, note, flow, tray_start, making, job_lines=None, idl
                 if reload:
                     reload()
                 apply_worker_count(runner, st)
+                if guard.step(runner, st):
+                    log(oomguard.NOTE)
+                    if tray:
+                        tray.notify(oomguard.NOTE)
                 if time.time() >= next_label:         # the label for the tray: once a day, every 30 minutes while unknown
                     next_label = time.time() + (identity.REFRESH_SECONDS if worker_label(install) else identity.RETRY_SECONDS)
                     ask_site_for_label(install)

@@ -180,6 +180,10 @@ anything goes full screen.
 
 **Does it cost anything?** No. The only cost is electricity while your PC would otherwise be idle.
 
+**I chose two workers and now there is one?** The graphics card ran out of memory on three different jobs within six
+hours, so the app went back to one by itself. Close whatever else uses the card, then turn the second one back on in
+Settings.
+
 **Something looks wrong?** Open an issue on the
 [SpeakStone add-on's page](https://github.com/dandwhelan/SpeakStone_Main/issues).
 
