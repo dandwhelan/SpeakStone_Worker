@@ -6,8 +6,8 @@ yet, so a player need not open the in-game export window and paste it on the web
 The add-on keeps what it captures in its saved variables (WTF/Account/<account>/SavedVariables/SpeakStone_Main.lua for
 retail, SpeakStone_Forever_Main.lua for WoW Forever), under `<DB>.harvest`. This module reads those files (never
 writes them, never runs them: a small parser reads only Lua tables), builds an export in the same shape as the in-game
-window's (SpeakStone_MainExport = {locale, build, flavour, ..., quests, gossip, itemText, npcChat, bugs}) and POSTs it
-to /api/worker/harvest with the worker key.
+window's (SpeakStone_MainExport = {locale, build, flavour, ..., quests, gossip, itemText, npcChat, bugs, speakers,
+unknownGossip}) and POSTs it to /api/worker/harvest with the worker key.
 
 What it does not do:
 - It cannot mark lines "sent" inside the add-on: WoW rewrites saved variables on logout, so an edit would be lost or
@@ -48,7 +48,17 @@ GAME_NAMES = {"_retail_": "Retail", "_forever_": "WoW Forever", "_classic_": "Cl
 TEST_REALM = re.compile(r"ptr|beta|alpha", re.I)
 # What the in-game export carries (Harvester.lua HarvestExportBatches). "speakers" (who says a voiced quest line that has
 # no speaker on record, add-on 6.1.x) was missing until 1.2.23, so those reports never left a worker PC.
-KINDS = ("quests", "gossip", "itemText", "npcChat", "bugs", "speakers")
+KINDS = ("quests", "gossip", "itemText", "npcChat", "bugs", "speakers", "unknownGossip")
+# "unknownGossip" (2026-12-23): gossip text from a window whose NPC the client would not name (the Lorewalking
+# instances hide the speaker's GUID and name, not the words). A list in the add-on's store, exported under its own key.
+# A site older than that section ignores it and still answers "ok" for the rest of the export, and what counts as sent
+# is cleared from the add-on (write_receipt): so an entry of these kinds counts as sent only when the site's reply
+# names the section in its counts. Until the site can, the lines wait in the game. Last in KINDS, so they travel with
+# other entries when there are any.
+CONFIRM_KINDS = ("unknownGossip",)
+# Kinds the add-on keeps as a list: an entry's position moves when the add-on clears the ones before it, so the
+# position is left out of its fingerprint, or a line already sent would be sent again from its new place.
+LIST_KINDS = ("unknownGossip",)
 QUEST_PASSAGES = ("description", "progress", "completion")
 RECEIPT_NAME = "WorkerReceipt.lua"      # ships empty in add-on 6.1.3+; see write_receipt()
 RECEIPT_MAX = 200_000                   # hashes in one receipt; far above any real store
@@ -516,6 +526,10 @@ def entry_sent_keys(kind, key, entry):
     elif kind == "speakers":
         if entry.get("npcID") is not None:
             out.append(sent_key("s", key, entry["npcID"]))
+    elif kind == "unknownGossip":
+        # By its words alone (Harvester.lua SentKey("u", entry.text)): the key is only its place in the list.
+        if isinstance(entry.get("text"), str):
+            out.append(sent_key("u", entry["text"]))
     return out
 
 
@@ -528,7 +542,7 @@ def confirmed_keys(harvest, flavour, sent):
             continue
         for k, entry in tbl.items():
             piece = entry_text(k, entry)
-            if piece is not None and fingerprint(flavour, kind, piece) in sent:
+            if piece is not None and entry_print(flavour, kind, entry, piece) in sent:
                 keys.update(entry_sent_keys(kind, k, entry))
     return keys
 
@@ -589,6 +603,29 @@ def fingerprint(flavour, kind, piece):
     return hashlib.sha256(f"{flavour}\x1f{kind}\x1f{piece}".encode("utf-8")).hexdigest()[:32]
 
 
+def entry_print(flavour, kind, entry, piece):
+    """The fingerprint one stored entry is remembered by. `piece` is its export text (entry_text). For a kind the
+    add-on keeps as a list (LIST_KINDS) the place in the list is left out."""
+    if kind in LIST_KINDS:
+        piece = entry_text(0, entry)
+    return fingerprint(flavour, kind, piece)
+
+
+def confirm_prints(harvest, flavour):
+    """Fingerprints of the stored entries that count as sent only when the site's reply names their section
+    (CONFIRM_KINDS). -> {fingerprint: kind}"""
+    out = {}
+    for kind in CONFIRM_KINDS:
+        tbl = harvest.get(kind) if isinstance(harvest, dict) else None
+        if not isinstance(tbl, dict):
+            continue
+        for k, entry in tbl.items():
+            piece = entry_text(k, entry)
+            if piece is not None:
+                out[entry_print(flavour, kind, entry, piece)] = kind
+    return out
+
+
 def game_meta(game, flavour):
     """locale, build, interface and add-on version, read from the game folder (the in-game export asks the client)."""
     meta = {"locale": "enUS", "flavour": flavour}
@@ -645,7 +682,7 @@ def build_batches(harvest, meta, sent, flavour, max_bytes=BATCH_BYTES):
             piece = entry_text(key, entry)
             if piece is None:
                 continue
-            fp = fingerprint(flavour, kind, piece)
+            fp = entry_print(flavour, kind, entry, piece)
             if fp in sent:
                 skipped += 1
                 continue
@@ -785,7 +822,8 @@ def recent_uploads(install, n=20):
 def collect_and_send(install, base, key, wow_folder="", poster=post_export, roots=None, say=print,
                      poster_caches=None):
     """Find every SpeakStone saved-variables file, send what is new. -> summary dict."""
-    summary = {"files": 0, "entries": 0, "skipped": 0, "uploads": 0, "new": 0, "receipts": 0, "errors": []}
+    summary = {"files": 0, "entries": 0, "skipped": 0, "uploads": 0, "new": 0, "receipts": 0, "waiting": 0,
+               "errors": []}
     stores = []                                       # (game, flavour, harvest) read this run, for the receipts
     roots = roots if roots is not None else candidate_roots(wow_folder or None)
     files = find_saved_variables(roots)
@@ -818,13 +856,30 @@ def collect_and_send(install, base, key, wow_folder="", poster=post_export, root
         if not batches:
             say(f"{where}: nothing new.")
             continue
+        needs = confirm_prints(harvest, flavour)    # entries sent only if the site's reply names their section
         for source, fps in zip(batches, prints):
             ok, res = poster(base, key, source)
+            if not ok and all(fp in needs for fp in fps):
+                # Nothing in this upload but such entries, and a site older than their section calls that export
+                # empty. They wait in the game; not an error the player can do anything about.
+                summary["waiting"] += len(fps)
+                say(f"{where}: {len(fps)} lines with no NPC named wait for a site update.")
+                log_upload(install, f"{where}: {len(fps)} lines with no NPC named kept for later ({res})")
+                break
             if not ok:
                 summary["errors"].append(f"{where}: {res}")
                 say(f"{where}: {res}")
                 log_upload(install, f"{where}: NOT SENT, {len(fps)} entries kept for next time ({res})")
                 break
+            held = [fp for fp in fps if fp in needs and needs[fp] not in res]
+            if held:
+                fps = [fp for fp in fps if fp not in set(held)]
+                summary["waiting"] += len(held)
+                say(f"{where}: {len(held)} lines with no NPC named wait for a site update.")
+                log_upload(install, f"{where}: {len(held)} lines with no NPC named kept for later "
+                                    f"(the site did not confirm them)")
+                if not fps:
+                    continue
             sent.update(fps)
             save_sent(install, sent)               # after every upload, so a later failure does not resend this one
             summary["uploads"] += 1
@@ -910,7 +965,7 @@ def _count_entries(harvest, flavour, sent):
             if piece is None:
                 continue
             total += 1
-            if fingerprint(flavour, kind, piece) not in sent:
+            if entry_print(flavour, kind, entry, piece) not in sent:
                 waiting += 1
     return total, waiting
 
