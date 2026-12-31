@@ -14,10 +14,19 @@ Run it in the IndexTTS-2 Python environment; it needs the weights in INDEXTTS2_D
 Hugging Face cache: that cache wants Windows symlinks, which an ordinary account may not create).
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # less fragmentation: matters on an 8 GB card
+# The graphics card does the work, so the CPU libraries need no thread per core. Each OpenBLAS thread sets memory aside
+# when numpy is imported (about 1 GB in all on a 16-thread PC), and idle OpenMP threads spin for a while after every
+# small job. Read once, at import: these lines must stay above numpy and torch. A value already set wins.
+# MIMALLOC_PURGE_DELAY: on Windows torch's allocator keeps memory it has freed, so about 1 GB that only the model load
+# needed stayed with the engine for good (measured 2026-12-31). 0 gives freed memory back to Windows at once.
+for _k, _v in (("OPENBLAS_NUM_THREADS", "1"), ("OMP_NUM_THREADS", "2"), ("MKL_NUM_THREADS", "2"),
+               ("MIMALLOC_PURGE_DELAY", "0")):
+    os.environ.setdefault(_k, _v)
 import random
 import re
 import shutil
@@ -358,6 +367,53 @@ def _build_indextts2(IndexTTS2, kw, use_sdpa):
         mv2.GPT2Config = orig_m
 
 
+W2V_LAYERS = 17      # infer_v2.get_emb reads hidden_states[17] of the voice encoder: the output of its 17th layer of 24
+
+
+def lean_load_enabled(environ=None):
+    """Load the model with less memory (lean_load). IDX2_LEAN_LOAD=0 turns it off."""
+    env = os.environ if environ is None else environ
+    return (env.get("IDX2_LEAN_LOAD") or "1").strip() != "0"
+
+
+@contextlib.contextmanager
+def lean_load(half_gpt):
+    """While the model is built, use less memory for the same weights:
+      * checkpoints are mapped from disk instead of read into memory whole, next to the model they are copied into;
+      * the GPT is narrowed to float16 before its weights go in, not after it is on the card (`half_gpt`, as use_fp16):
+        the same rounding of the same numbers, without the full-size copy;
+      * the voice encoder is built without its last 7 layers. The engine reads the output of layer 17 and nothing after
+        it, so those layers only took memory and time.
+    Everything is put back afterwards."""
+    import indextts.infer_v2 as iv
+    import indextts.utils.maskgct_utils as mu
+    orig_load, orig_ckpt, orig_w2v = torch.load, iv.load_checkpoint, mu.Wav2Vec2BertModel
+
+    def load(f, *args, **kw):
+        if isinstance(f, (str, os.PathLike)) and kw.get("map_location") == "cpu" and "mmap" not in kw:
+            try:
+                return orig_load(f, *args, mmap=True, **kw)
+            except (RuntimeError, ValueError, OSError):
+                pass                             # a file in the old format cannot be mapped: read it as before
+        return orig_load(f, *args, **kw)
+
+    def checkpoint(model, path):
+        return orig_ckpt(model.half() if half_gpt else model, path)
+
+    class ShortW2v(orig_w2v):
+        _keys_to_ignore_on_load_unexpected = [r"^encoder\.layers\.(1[7-9]|2\d)\."]   # left out on purpose: no warning
+
+        @classmethod
+        def from_pretrained(cls, name, **kw):
+            return super().from_pretrained(name, num_hidden_layers=W2V_LAYERS, **kw)
+
+    torch.load, iv.load_checkpoint, mu.Wav2Vec2BertModel = load, checkpoint, ShortW2v
+    try:
+        yield
+    finally:
+        torch.load, iv.load_checkpoint, mu.Wav2Vec2BertModel = orig_load, orig_ckpt, orig_w2v
+
+
 HF_REQUIRED_REPOS = (
     "models--amphion--MaskGCT",
     "models--facebook--w2v-bert-2.0",
@@ -431,11 +487,16 @@ def load_model(device):
               use_deepspeed=os.environ.get("IDX2_DEEPSPEED") == "1",
               use_accel=USE_ACCEL)   # needs flash-attn; timing test 2026-11-07
     use_sdpa = (device == "cuda") and gpt_sdpa_enabled()
+
+    def build():
+        with lean_load(kw["use_fp16"]) if lean_load_enabled() else contextlib.nullcontext():
+            return _build_indextts2(IndexTTS2, kw, use_sdpa)
+
     tts = None
     offline_err = None
     if try_offline:
         try:
-            tts = _build_indextts2(IndexTTS2, kw, use_sdpa)
+            tts = build()
         except Exception as e:
             offline_err = str(e)
         finally:
@@ -448,7 +509,7 @@ def load_model(device):
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        tts = _build_indextts2(IndexTTS2, kw, use_sdpa)
+        tts = build()
     if use_sdpa:
         print("[IndexTTS-2] GPT SDPA attention on", flush=True)
     if USE_ACCEL:

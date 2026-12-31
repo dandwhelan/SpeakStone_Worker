@@ -281,7 +281,7 @@ docker run --gpus all -e SSW_WORKER_KEY=sswk_... speakstone-worker
 
 ### Engine optimizations (CUDA)
 
-On CUDA GPUs, `indextts2_worker.py` enables three optimizations by default (same weights, no extra packages):
+On CUDA GPUs, `indextts2_worker.py` enables these optimizations by default (same weights, no extra packages):
 
 - **GPT SDPA attention** (`IDX2_GPT_SDPA=0` to disable): uses PyTorch's built-in fused scaled dot-product attention
   for GPT-2 instead of eager attention.
@@ -290,6 +290,12 @@ On CUDA GPUs, `indextts2_worker.py` enables three optimizations by default (same
   8 GB spills, with an automatic FP32 fallback if any clip produces NaN/Inf). `w2v-bert` and `BigVGAN` remain in FP32.
 - **Offline-first cache load:** when all four Hugging Face helper repos are already cached locally, model reloads skip
   per-file Hub metadata checks (~17–21 s vs ~37 s), falling back to online automatically if any file is missing.
+- **Less RAM and CPU:** model files are mapped from disk instead of read into memory whole, the GPT is narrowed to
+  `float16` before its weights go in, and the voice encoder is built without the 7 layers the engine never reads
+  (`IDX2_LEAN_LOAD=0` to disable these three). The CPU libraries use at most 2 threads, and on Windows freed memory is
+  given back at once; `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `MIMALLOC_PURGE_DELAY` win if you
+  set them. Measured on an 8 GB RTX 3070 Ti, five lines, byte-identical audio: CPU time 153 s to 97 s, peak committed
+  memory 13.4 GB to 10.3 GB, peak VRAM 6.2 GB to 5.6 GB, same speed.
 - **Parallel keep-alive reference fetching:** `net_worker.py` fetches job voice references in parallel (up to 8
   threads) over pooled keep-alive HTTPS connections.
 
