@@ -1,4 +1,6 @@
-# SpeakStone Worker
+<img src="cli/speakstone_worker/assets/icon.png" alt="SpeakStone icon: a gold exclamation mark and sound bars rising from an open book" width="128">
+
+# SpeakStone Worker: companion app for the WoW quest voiceover addon
 
 **The companion app for [SpeakStone Narration](https://speakstone.beanw.co.uk), the World of Warcraft add-on that
 reads quests, books and conversations aloud in voices similar to the in-game characters.**
@@ -9,6 +11,7 @@ reads quests, books and conversations aloud in voices similar to the in-game cha
 **[⬇ Download for Windows](https://github.com/dandwhelan/SpeakStone_Worker/releases/latest/download/SpeakStoneWorker-windows.exe)**
 · [Linux and all downloads](https://github.com/dandwhelan/SpeakStone_Worker/releases/latest)
 · [See the network live](https://speakstone.beanw.co.uk/network)
+· [The SpeakStone add-on](https://github.com/dandwhelan/SpeakStone_Main)
 
 Unofficial; not affiliated with Blizzard Entertainment. Free, and it always will be.
 
